@@ -352,7 +352,7 @@ dotnet test FeTL.slnx -c Release
 
 The library targets .NET 10. It has two package references: Fli, for the description of a command, and FsHttp,
 for the HTTP requests. The tests use MSTest, and DuckDB.NET for the DuckDB example. The tests of the processes
-need a POSIX system with `bash`.
+need Linux with `bash`: they read `/proc` and use GNU `cp`.
 
 To release a version, push a tag such as `v0.1.0`. The Release workflow runs the tests, packs that version and
 pushes it to nuget.org with the `NUGET_TOKEN` secret of the repository.

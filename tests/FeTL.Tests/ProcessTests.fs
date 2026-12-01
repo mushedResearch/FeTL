@@ -1,4 +1,4 @@
-/// The tests need a POSIX system with bash, sleep, cat and cp.
+/// The tests need Linux (/proc) with bash, sleep, cat and GNU cp.
 module FeTL.Tests.ProcessTests
 
 open System

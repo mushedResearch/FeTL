@@ -11,13 +11,8 @@ permissions:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # The tests of the processes need a POSIX system with bash: no Windows runner.
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # The tests of the processes need Linux (/proc, GNU cp): see "Build and test" in the README.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

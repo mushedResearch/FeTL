@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FeTL/FeTL.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FeTL.Tests/FeTL.Tests.fsproj" />
+  </Folder>
+</Solution>

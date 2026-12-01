@@ -1,0 +1,87 @@
+module FeTL.Tests.HashTests
+
+open System
+open System.Collections.Generic
+open Microsoft.VisualStudio.TestTools.UnitTesting
+open FeTL
+
+type Window = { Symbol: string; Days: int }
+
+type Side =
+    | Buy
+    | Sell of limit: float
+
+[<TestClass>]
+type HashTests() =
+
+    // The canonical text is the format of each id in each store. A change of this text gives each output a new
+    // id, and each node runs again: change this test only for a new version of the format.
+    [<TestMethod>]
+    member _.TheCanonicalTextIsConstant() =
+        let value = ("AAPL", 20, 0.5, { Symbol = "MSFT"; Days = 3 }, [ Buy; Sell 1.25 ], DateOnly(2026, 11, 27), (None: int option))
+
+        Assert.AreEqual(
+            "(s:4:AAPLi32:2:20f64:3:0.5{Days=i32:1:3Symbol=s:4:MSFT}[<Buy><Sellf64:4:1.25>]date:10:2026-11-27~)",
+            Hash.canonical value
+        )
+
+        Assert.AreEqual(Hash.ofText (Hash.canonical value), Hash.ofValue value)
+        Assert.AreEqual(64, (Hash.ofValue value).Value.Length)
+
+    [<TestMethod>]
+    member _.EqualStructuresHaveEqualHashes() =
+        Assert.AreEqual(Hash.ofValue { Symbol = "A"; Days = 1 }, Hash.ofValue {| Symbol = "A"; Days = 1 |})
+        Assert.AreEqual(Hash.ofValue (Map.ofList [ "a", 1; "b", 2 ]), Hash.ofValue (Map.ofList [ "b", 2; "a", 1 ]))
+        Assert.AreEqual(Hash.ofValue [| 1.0; 2.0 |], Hash.ofValue [| 1.0; 2.0 |])
+
+    [<TestMethod>]
+    member _.DifferentValuesHaveDifferentHashes() =
+        let hashes =
+            [ Hash.ofValue 1
+              Hash.ofValue 1L
+              Hash.ofValue "1"
+              Hash.ofValue (1, 2)
+              Hash.ofValue [ 1; 2 ]
+              Hash.ofValue ("ab", "c")
+              Hash.ofValue ("a", "bc")
+              Hash.ofValue [| 1.0; 2.0 |]
+              Hash.ofValue [| 2.0; 1.0 |]
+              Hash.ofValue Buy
+              Hash.ofValue (Sell 1.0) ]
+
+        Assert.AreEqual(hashes.Length, (List.distinct hashes).Length)
+
+    [<TestMethod>]
+    member _.AValueWithNoConstantHashIsAnError() =
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue (fun (x: int) -> x + 1) |> ignore) |> ignore
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue (Dictionary<string, int>()) |> ignore) |> ignore
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue (obj ()) |> ignore) |> ignore
+
+    [<TestMethod>]
+    member _.ANodeInTheArgumentsIsADependency() =
+        let source = Etl.source "numbers" 1 (etl { return 1 })
+        let other = Etl.source "numbers" 2 (etl { return 1 })
+        let make (dep: Node<int>) = Etl.calc "double" (dep, "x") (etl { return 2 })
+
+        CollectionAssert.AreEqual([| source :> Node |], (make source).Deps)
+        Assert.AreEqual((make source).Id, (make source).Id)
+        Assert.AreNotEqual((make source).Id, (make other).Id)
+        Assert.AreNotEqual((make source).Id, (make source |> Etl.version 2).Id)
+
+    [<TestMethod>]
+    member _.TheLabelIsTheTextOfTheArguments() =
+        let label args = (Etl.calc "n" args (etl { return 0 })).Label
+        Assert.AreEqual("AAPL_20", label ("AAPL", 20))
+        Assert.AreEqual("Symbol=AAPL_Days=20", label { Symbol = "AAPL"; Days = 20 })
+        Assert.AreEqual("2026-11-27_Sell_1.5", label (DateOnly(2026, 11, 27), Sell 1.5))
+        Assert.AreEqual("", label ())
+        // A node has no text, and a character that is not safe in a file name becomes '-'.
+        Assert.AreEqual("a-b", label (Etl.source "s" () (etl { return 0 }), "a/b"))
+
+    [<TestMethod>]
+    member _.TheSlotGivesTheNames() =
+        let slot = { Name = "prices/daily"; Label = "AAPL"; Id = Hash.ofText "x" }
+        Assert.AreEqual($"prices/daily/AAPL-{slot.Id.Short}.parquet", slot.Path "parquet")
+        Assert.AreEqual($"prices/daily/{slot.Id.Short}.parquet", { slot with Label = "" }.Path "parquet")
+        Assert.AreEqual($"prices_daily_{slot.Id.Short}", slot.Ident)
+        Assert.AreEqual(16, slot.Id.Short.Length)

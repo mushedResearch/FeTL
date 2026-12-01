@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- NuGet package. The release workflow sets Version from the tag (v1.2.3 gives 1.2.3). -->
+  <PropertyGroup>
+    <PackageId>FeTL</PackageId>
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <Authors>mushed Research</Authors>
+    <Company>mushed Research</Company>
+    <Copyright>Copyright (c) 2026 mushedResearch</Copyright>
+    <Description>Idempotent ETL pipelines in F#: each step gets a hash of its parameters and of the steps before it, the file names come from that hash, and a second run with the same inputs does no work. Plug-ins save and load the outputs; process and HTTP nodes are included.</Description>
+    <PackageTags>fsharp;f#;etl;pipeline;idempotent;incremental;data;dag</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/mushedResearch/FeTL</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/mushedResearch/FeTL</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <!-- SourceLink (built into the .NET SDK) and a symbol package for nuget.org. -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <!-- A published library references the lowest FSharp.Core it needs, not the one of the SDK that
+       builds it, so that applications choose theirs (dotnet/fsharp docs/fsharp-core-notes.md). -->
+  <ItemGroup>
+    <PackageReference Update="FSharp.Core" Version="10.0.100" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Fli describes a command (`cli { }`). FeTL starts the process: see Process.fs. -->
+    <PackageReference Include="Fli" Version="1.1001.0" />
+    <!-- FsHttp sends the requests of the HTTP nodes: see Http.fs. -->
+    <PackageReference Include="FsHttp" Version="15.0.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- One-shot algebraic effects; for the origin of the design, see "Licence" in the README. -->
+    <Compile Include="Effects/EffectfulCode.fs" />
+    <Compile Include="Hash.fs" />
+    <Compile Include="Store.fs" />
+    <Compile Include="Node.fs" />
+    <Compile Include="Engine.fs" />
+    <Compile Include="Process.fs" />
+    <Compile Include="Http.fs" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MSTest" Version="4.0.1" />
+    <!-- For DuckDbTests.fs only: an example of a plug-in. The library has no package reference. -->
+    <PackageReference Include="DuckDB.NET.Data.Full" Version="1.5.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="Support.fs" />
+    <Compile Include="HashTests.fs" />
+    <Compile Include="StoreTests.fs" />
+    <Compile Include="PipelineTests.fs" />
+    <Compile Include="PlugTests.fs" />
+    <Compile Include="AsyncTests.fs" />
+    <Compile Include="FileSetTests.fs" />
+    <Compile Include="ProcessTests.fs" />
+    <Compile Include="HttpTests.fs" />
+    <Compile Include="DuckDbTests.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/FeTL/FeTL.fsproj" />
+  </ItemGroup>
+
+</Project>

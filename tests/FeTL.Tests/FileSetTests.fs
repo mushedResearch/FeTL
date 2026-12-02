@@ -3,7 +3,6 @@ module FeTL.Tests.FileSetTests
 open System
 open System.IO
 open System.Text
-open System.Threading
 open Microsoft.VisualStudio.TestTools.UnitTesting
 open FeTL
 open FeTL.Tests.Support
@@ -292,7 +291,7 @@ type FileSetTests() =
 
         let short = Source.every (TimeSpan.FromMilliseconds 20.0)
         let before = value short
-        Thread.Sleep 60
+        pause 60
         Assert.AreNotEqual(before, value short)
         // Each run has a new value, and one run has one value.
         Assert.AreNotEqual(wait (Engine().Run Source.eachRun), wait (Engine().Run Source.eachRun))

@@ -14,6 +14,18 @@ do ()
 
 let wait (work: Task<'T>) : 'T = work.GetAwaiter().GetResult()
 
+/// Waits for a time, in the code of a test. MSTest runs each test on a thread of the pool, and the engine starts
+/// each node on a thread of the pool. The pool adds a thread immediately for a thread that waits for a task. For
+/// a thread that sleeps, or that waits for a semaphore, it adds a thread only after some time: with a small pool,
+/// such a test keeps the thread that its node needs. Thus the code of a test waits only for tasks.
+///
+/// The test host keeps one thread of the pool for the full run. With a pool of one thread
+/// (`DOTNET_ThreadPool_ForceMinWorkerThreads=1`), the pool thus has no thread for a node, and adds about one
+/// thread each second. The tests that MSTest starts get the first of these threads, and a node starts after
+/// them: more than 10 seconds after its run, with 24 processors. Thus a test that waits for a start waits for a
+/// maximum of 60 seconds.
+let pause (milliseconds: int) : unit = Task.Delay(milliseconds).Wait()
+
 let tempFolder () : string = Directory.CreateTempSubdirectory("fetl-").FullName
 
 // The codec of the README. It writes NaN and the infinities as "NaN" and "Infinity".

@@ -24,12 +24,13 @@ let private alive (text: string) : int list =
         | _ -> None)
     |> List.ofArray
 
-/// Waits until the number of the processes with the text is `count`, for a maximum of 5 seconds.
+/// Waits until the number of the processes with the text is `count`, for a maximum of 60 seconds. With a pool of
+/// one thread, a node starts some seconds after the run: see `pause`.
 let private waitFor (text: string) (count: int) : int =
     let watch = Stopwatch.StartNew()
 
-    while (alive text).Length <> count && watch.Elapsed < TimeSpan.FromSeconds 5.0 do
-        Thread.Sleep 20
+    while (alive text).Length <> count && watch.Elapsed < TimeSpan.FromSeconds 60.0 do
+        pause 20
 
     (alive text).Length
 

@@ -313,7 +313,9 @@ type HttpTests() =
         let cancelled (file: Node<Blob>) =
             use source = new CancellationTokenSource()
             let work = Engine(cancellationToken = source.Token).Run file
-            Assert.IsTrue(started.Wait(TimeSpan.FromSeconds 10.0))
+            // With a pool of one thread, the server gets the request some seconds after the start of the run:
+            // see `pause`.
+            Assert.IsTrue(wait (started.WaitAsync(TimeSpan.FromSeconds 60.0)))
             let watch = Stopwatch.StartNew()
             source.Cancel()
             let failure = failureOf (fun () -> work)
@@ -332,7 +334,7 @@ type HttpTests() =
         let watch = Stopwatch.StartNew()
 
         while files () > 0 && watch.Elapsed < TimeSpan.FromSeconds 5.0 do
-            Thread.Sleep 20
+            pause 20
 
         Assert.AreEqual(0, files ())
 

@@ -402,7 +402,8 @@ type PipelineTests() =
             })
 
         // Each node waits for the other node: the result is true only if the two nodes run at the same time.
-        Assert.IsTrue(wait (Engine().Run both))
+        // The engine has two places: with the default, an engine on a machine with one processor has one.
+        Assert.IsTrue(wait (Engine(maxParallel = 2).Run both))
 
     [<TestMethod>]
     member _.MaxParallelLimitsTheCodeThatRunsAtTheSameTime() =

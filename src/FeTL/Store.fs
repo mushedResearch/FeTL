@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
@@ -108,9 +107,14 @@ type HashingStream(inner: Stream) =
                 inner.Flush()
 
 /// A file in a store.
+// `before` runs one time, before the first write through this value: the file of a node tells the engine there
+// that its output changes.
 [<Sealed>]
-type Blob(store: IStore, key: string) =
+type Blob internal (store: IStore, key: string, before: unit -> Task) =
     let mutable content: Hash option = None
+    let first = lazy (before ())
+
+    new(store: IStore, key: string) = Blob(store, key, (fun () -> Task.CompletedTask))
 
     member _.Store = store
     member _.Key = key
@@ -124,6 +128,7 @@ type Blob(store: IStore, key: string) =
     /// Writes the file through a stream: see `IStore.Write`.
     member _.Write(write: Stream -> Task) : Task<unit> =
         task {
+            do! first.Value
             let! hash = store.Write(key, write)
             content <- Some hash
         }
@@ -131,6 +136,8 @@ type Blob(store: IStore, key: string) =
     /// Writes the file with a tool that writes to an address: see `IStore.WriteAt`.
     member _.WriteFile(write: string -> unit) : Task<unit> =
         task {
+            do! first.Value
+
             let! hash =
                 store.WriteAt(
                     key,
@@ -227,18 +234,41 @@ type LocalStore(root: string) =
                         File.Copy(file, temporary)))
             :> Task
 
+/// One read of the code of a node: what it read, and the content hash that it got.
+type Read =
+    {
+        /// The id of the node that the code read, or the hash of an effect that a tracked handler answered.
+        Key: Hash
+        /// The hash of the content that the code got.
+        Content: Hash
+    }
+
+/// What the output of a node is made from: the reads of the build, in their sequence.
+type Trace =
+    {
+        /// The hash of the content hashes of the nodes in the arguments.
+        Inputs: Hash
+        /// Each read of the build: the nodes in the arguments first, then the reads of the code. A stamp of
+        /// version 0.1.0 has no reads.
+        Reads: Read[]
+    }
+
 /// What a sink keeps with an output, to know if the output is current.
 type Stamp =
     {
-        /// The hash of the content hashes of the nodes in the arguments, at the time that the code ran.
-        Inputs: Hash
+        /// What the output is made from.
+        Trace: Trace
         /// The hash of the content of the output.
         Content: Hash
     }
 
 /// The stamp of a file of a store: a small file with the same key and the extension `stamp`.
+// The text: the hash of the inputs, the hash of the content, then one line for each read (key, space, content).
+// The first two lines are the stamp of version 0.1.0: that version made no trace.
 module Stamp =
     let private keyOf (key: string) = key + ".stamp"
+
+    let private isHash (text: string) = text.Length = 64
 
     let private writeText (store: IStore) (key: string) (text: string) : Task<unit> =
         task {
@@ -246,6 +276,37 @@ module Stamp =
             let! _ = store.Write(keyOf key, (fun stream -> stream.WriteAsync(bytes, 0, bytes.Length)))
             return ()
         }
+
+    /// The text of a stamp.
+    let format (stamp: Stamp) : string =
+        let text = StringBuilder()
+        text.Append(stamp.Trace.Inputs.Value).Append('\n').Append(stamp.Content.Value).Append('\n') |> ignore
+
+        for read in stamp.Trace.Reads do
+            text.Append(read.Key.Value).Append(' ').Append(read.Content.Value).Append('\n') |> ignore
+
+        text.ToString()
+
+    /// The stamp of a text, or nothing for a text that is not a complete stamp.
+    let parse (text: string) : Stamp option =
+        let lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+
+        let readOf (line: string) : Read option =
+            match line.Split ' ' with
+            | [| key; content |] when isHash key && isHash content -> Some { Key = Hash key; Content = Hash content }
+            | _ -> None
+
+        if lines.Length < 2 || not (isHash lines[0] && isHash lines[1]) then
+            None
+        else
+            let reads = lines[2..] |> Array.map readOf
+
+            if Array.exists Option.isNone reads then
+                None
+            else
+                Some
+                    { Trace = { Inputs = Hash lines[0]; Reads = Array.map Option.get reads }
+                      Content = Hash lines[1] }
 
     /// The stamp of the file of `key`, or nothing when the file or a complete stamp is missing.
     let read (store: IStore) (key: string) : Task<Stamp option> =
@@ -259,15 +320,10 @@ module Stamp =
                 use! stream = store.OpenRead(keyOf key)
                 use reader = new StreamReader(stream)
                 let! text = reader.ReadToEndAsync()
-
-                match text.Split('\n', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries) with
-                | [| inputs; content |] when inputs.Length = 64 && content.Length = 64 ->
-                    return Some { Inputs = Hash inputs; Content = Hash content }
-                | _ -> return None
+                return parse text
         }
 
-    let write (store: IStore) (key: string) (stamp: Stamp) : Task<unit> =
-        writeText store key $"{stamp.Inputs.Value}\n{stamp.Content.Value}\n"
+    let write (store: IStore) (key: string) (stamp: Stamp) : Task<unit> = writeText store key (format stamp)
 
     /// Makes the stamp of `key` not valid. Do this before the file changes: if the change stops before its end,
     /// the old stamp must not say that the new file is current.
@@ -277,6 +333,28 @@ module Stamp =
 
             if hasStamp then
                 do! writeText store key "building"
+        }
+
+    /// Keeps the file of `key` and its stamp under `previous`, when the file has a complete stamp: the version
+    /// before the next write. A store has no function that changes a name, thus this is a copy.
+    let keep (store: IStore) (key: string) (previous: string) : Task<unit> =
+        task {
+            match! read store key with
+            | None -> ()
+            | Some stamp ->
+                do! clear store previous
+
+                let! _ =
+                    store.Write(
+                        previous,
+                        fun target ->
+                            task {
+                                use! source = store.OpenRead key
+                                do! source.CopyToAsync target
+                            }
+                    )
+
+                do! write store previous stamp
         }
 
 /// Plug point: how a value of type 'T becomes the content of a file.
@@ -297,9 +375,3 @@ module Codec =
                 write stream value
                 Task.CompletedTask
           Read = fun stream -> Task.FromResult(read stream) }
-
-    /// JSON with System.Text.Json: for a small value, for example a record or a list of records.
-    let json<'T> : Codec<'T> =
-        { Ext = "json"
-          Write = fun stream value -> JsonSerializer.SerializeAsync<'T>(stream, value)
-          Read = fun stream -> JsonSerializer.DeserializeAsync<'T>(stream).AsTask() }

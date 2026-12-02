@@ -66,7 +66,15 @@ type HashTests() =
         CollectionAssert.AreEqual([| source :> Node |], (make source).Deps)
         Assert.AreEqual((make source).Id, (make source).Id)
         Assert.AreNotEqual((make source).Id, (make other).Id)
-        Assert.AreNotEqual((make source).Id, (make source |> Etl.version 2).Id)
+        Assert.AreNotEqual((make source).Id, (Etl.calc "double-v2" (source, "x") (etl { return 2 })).Id)
+
+    // A new version of FeTL must not build each output again. These are the ids that version 0.1.0 gave.
+    [<TestMethod>]
+    member _.TheIdOfANodeIsTheIdOfVersion010() =
+        let source = Etl.source "numbers" 1 (etl { return 1 })
+        let node = Etl.calc "double" (source, "x", 3) (etl { return 2 })
+        Assert.AreEqual(Hash "197a3d14ee4e63fa38526214701c0c69827f03e8124332efa9c38e1d4b7eb17c", source.Id)
+        Assert.AreEqual(Hash "c69e33a01ed24649b9d77c13e0150ede7e1738fece84c06c3da26831d5111a62", node.Id)
 
     [<TestMethod>]
     member _.TheLabelIsTheTextOfTheArguments() =

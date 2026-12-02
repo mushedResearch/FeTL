@@ -33,7 +33,7 @@ type Duck(path: string) =
             | null -> null
             | value -> string value)
 
-    do execute "CREATE TABLE IF NOT EXISTS fetl_stamps (ident VARCHAR PRIMARY KEY, inputs VARCHAR, content VARCHAR)"
+    do execute "CREATE TABLE IF NOT EXISTS fetl_stamps (ident VARCHAR PRIMARY KEY, stamp VARCHAR)"
 
     member _.Execute(sql: string) : unit = execute sql
 
@@ -45,21 +45,22 @@ type Duck(path: string) =
     member _.Table: Sink<string> =
         { Stamp =
             fun slot ->
-                match text $"SELECT inputs || ' ' || content FROM fetl_stamps WHERE ident = '{slot.Ident}'" with
+                match text $"SELECT stamp FROM fetl_stamps WHERE ident = '{slot.Ident}'" with
                 | null -> Task.FromResult None
-                | row ->
-                    let parts = row.Split ' '
-                    Task.FromResult(Some { Inputs = Hash parts[0]; Content = Hash parts[1] })
+                | row -> Task.FromResult(Stamp.parse row)
           Save =
-            fun slot inputs select ->
+            fun slot trace select ->
                 execute $"DELETE FROM fetl_stamps WHERE ident = '{slot.Ident}'"
                 // One statement: the table exists only with all its rows.
                 execute $"CREATE OR REPLACE TABLE {slot.Ident} AS {select}"
                 // The content hash of a table does not change with the sequence of its rows.
                 let content = Hash.ofText (text $"SELECT concat(count(*), ':', bit_xor(hash(t))) FROM {slot.Ident} AS t")
-                execute $"INSERT INTO fetl_stamps VALUES ('{slot.Ident}', '{inputs.Value}', '{content.Value}')"
+                // The text of a stamp: the trace of the build and the hash of the content.
+                let stamp = Stamp.format { Trace = trace; Content = content }
+                execute $"INSERT INTO fetl_stamps VALUES ('{slot.Ident}', '{stamp}')"
                 Task.FromResult(slot.Ident, content)
-          Load = fun slot -> Task.FromResult slot.Ident }
+          Load = fun slot -> Task.FromResult slot.Ident
+          Previous = Sink.noPrevious }
 
     interface IDisposable with
         member _.Dispose() = connection.Dispose()
@@ -99,7 +100,7 @@ type DuckDbTests() =
 
         // The engine answers a question with the database.
         let total =
-            Etl.node "total" bySymbol (Sink.file store Codec.json) (etl {
+            Etl.node "total" bySymbol (Sink.file store json) (etl {
                 let! table = bySymbol
                 counter.Ran "total"
                 return! number $"SELECT sum(qty) FROM {table}"

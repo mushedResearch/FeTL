@@ -257,7 +257,7 @@ type ProcessTests() =
                 })
 
         let total =
-            Etl.node "total" mirror (Sink.file bench.Store Codec.json) (etl {
+            Etl.node "total" mirror (Sink.file bench.Store json) (etl {
                 let! set = mirror
                 counter.Ran "total"
                 return set.Files |> Array.sumBy (fun file -> file.Length)

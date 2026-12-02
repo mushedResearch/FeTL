@@ -15,6 +15,9 @@
     <Compile Include="HashTests.fs" />
     <Compile Include="StoreTests.fs" />
     <Compile Include="PipelineTests.fs" />
+    <Compile Include="DynamicTests.fs" />
+    <Compile Include="DiffTests.fs" />
+    <Compile Include="EventTests.fs" />
     <Compile Include="PlugTests.fs" />
     <Compile Include="AsyncTests.fs" />
     <Compile Include="FileSetTests.fs" />

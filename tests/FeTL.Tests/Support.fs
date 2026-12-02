@@ -3,6 +3,8 @@ module FeTL.Tests.Support
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Text.Json
+open System.Text.Json.Serialization
 open System.Threading.Tasks
 open Microsoft.VisualStudio.TestTools.UnitTesting
 open FeTL
@@ -13,6 +15,17 @@ do ()
 let wait (work: Task<'T>) : 'T = work.GetAwaiter().GetResult()
 
 let tempFolder () : string = Directory.CreateTempSubdirectory("fetl-").FullName
+
+// The codec of the README. It writes NaN and the infinities as "NaN" and "Infinity".
+let private jsonOptions =
+    JsonSerializerOptions(NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals)
+
+/// JSON with System.Text.Json.
+let json<'T> : Codec<'T> =
+    Codec.create
+        "json"
+        (fun stream (value: 'T) -> JsonSerializer.Serialize(stream, value, jsonOptions))
+        (fun stream -> JsonSerializer.Deserialize<'T>(stream, jsonOptions))
 
 /// An example of a codec: an array of numbers as its bytes.
 let floats: Codec<float[]> =

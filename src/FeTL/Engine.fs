@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
+open System.Globalization
 open System.IO
 open System.Text
 open System.Text.Json
@@ -15,15 +16,24 @@ open EffectfulCode
 type Action =
     /// Runs the code of a source, to get the hash of its value.
     | Probe
-    /// The output is current: the code does not run.
+    /// The output is current: the code does not run to its end.
     | Reuse
     /// Runs the code and keeps the result in the sink.
     | Build
     /// Runs the code of a node that has no sink.
     | Compute
-    /// Only in a plan: the output exists, and a node before it builds. The node builds only if the content of
-    /// that node changes.
+    /// Only in a plan: the output exists, and a node that it read builds. The node builds only if the content
+    /// of that node changes.
     | Unknown
+
+/// What the code of a node did in a run or in a plan.
+type Ran =
+    /// The code did not start.
+    | NotStarted
+    /// The code started, and the engine stopped it at a read: the output is current, or a plan cannot continue.
+    | Stopped
+    /// The code ran to its end.
+    | ToEnd
 
 /// A node in a plan or in a run.
 type Step =
@@ -32,8 +42,18 @@ type Step =
         Action: Action
         /// The hash of the content of the output. In a plan, a node that builds has no content yet.
         Content: Hash option
-        /// The time of the code and of the sink. It is 0 in a plan.
+        /// The time of the code of the node, of the tasks that the code waits for, and of the sink. It is 0 in a
+        /// plan.
         Seconds: float
+        /// The time that the node waited: for a free place, for a limit, or for the value of a different node.
+        Waited: float
+        /// The nodes that the code read and that are not in the arguments, in the sequence of the reads. It is
+        /// empty when the code did not run.
+        Reads: Node list
+        /// What the code of the node did.
+        Ran: Ran
+        /// Why the node builds, or why a plan does not know its action. It is empty for each other action.
+        Why: string
     }
 
 /// The failure of the code or of the sink of a node. `InnerException` is the cause.
@@ -41,15 +61,231 @@ type NodeFailedException(node: Node, cause: exn) =
     inherit Exception($"The node '{node}' failed: {cause.Message}", cause)
     member _.Node = node
 
-/// The output of a node in a run: its content hash, and its value if the run built it.
-type internal Output = { Content: Hash; Built: obj option }
+/// What an event of a run says about a node.
+type EventKind =
+    /// The engine starts the code of the node.
+    | Started
+    /// The node ended with no failure: the step says what the run did for it, and how long.
+    | Ended of Step
+    /// The code or the sink of the node failed, or a cancellation stopped the node. A node that reads a node
+    /// that failed has this event too, with the failure of that node.
+    | Failed of exn
+
+/// One event of a run: see `Engine.Events`. `string event` is a line for a log, for example
+/// `17:38:09.650 build prices: ran 0.520 s, because the sink has no complete output`.
+type RunEvent =
+    {
+        /// The time of the event, in UTC.
+        Time: DateTime
+        Node: Node
+        Kind: EventKind
+    }
+
+    /// The event as text, with no time.
+    member event.Text: string =
+        let seconds (value: float) = value.ToString("F3", CultureInfo.InvariantCulture)
+
+        match event.Kind with
+        | Started -> $"start {event.Node}"
+        | Failed cause ->
+            match cause with
+            | :? OperationCanceledException -> $"cancel {event.Node}"
+            // The failure of this node: its message has the name of the node already.
+            | :? NodeFailedException as failure when failure.Node.Id = event.Node.Id ->
+                $"fail {event.Node}: {failure.InnerException.Message}"
+            | _ -> $"fail {event.Node}: {cause.Message}"
+        | Ended step ->
+            let action = (string step.Action).ToLowerInvariant()
+
+            let code =
+                match step.Ran with
+                | NotStarted -> "the code did not start"
+                | Stopped -> $"the engine stopped the code after {seconds step.Seconds} s"
+                | ToEnd -> $"ran {seconds step.Seconds} s"
+
+            let waited = if step.Waited >= 0.001 then $", waited {seconds step.Waited} s" else ""
+            let why = if step.Why = "" then "" else $", because {step.Why}"
+            $"{action} {event.Node}: {code}{waited}{why}"
+
+    override event.ToString() =
+        event.Time.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture) + " " + event.Text
+
+/// The effects of the code of the engine. That code is `etl { }` code, as the code of a node is: the loop of a
+/// strand runs the two.
+type internal Op =
+    /// Runs code as a callee. Its frame is linked to the frame that waits for it (`Frame.Caller`), thus the
+    /// depth of the calls is on the heap, and not on the CLR stack.
+    | Call of (IFrameContext -> Frame)
+    /// Runs each code at the same time, each in a strand of its own. The answer is the results, as `obj[]`.
+    | Fork of (IFrameContext -> Frame)[]
+
+/// How the engine stops the code of a node whose output is current: the failure of the effect that the code
+/// waits for. The `finally` and `use` of the code run, as for a cancellation.
+type internal Cutoff() =
+    inherit OperationCanceledException("The engine stopped the code of a node: the output of the node is current.")
+
+/// The result of the evaluation of a node in a run. A failure is a value here: the code of the engine raises it
+/// only in the code of the node that reads the node.
+type internal Outcome =
+    {
+        /// The hash of the content. Nothing only in a plan, for a node that builds.
+        Content: Hash option
+        /// The value: the sink loads it at the first use.
+        Value: Lazy<Task<obj>>
+        Failure: exn
+    }
+
+/// One loop of frames: code, the code that it called, and so on. Each frame waits for the frame that it called.
+/// One thread runs a strand at a time.
+// The strand is the scheduler of its frames: they use its pools.
+[<Sealed; AllowNullLiteral>]
+type internal Strand() =
+    inherit Scheduler()
+
+    /// The frame to continue with, while the strand waits for a task.
+    member val Current: Frame = null with get, set
+
+    /// True while the strand has a place of `maxParallel` for the next step of the code of a node.
+    member val HasPlace = false with get, set
+
+    /// The result of the first frame.
+    member val Done = TaskCompletionSource<obj>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+/// The state of a plan: `Engine.Plan`.
+[<Sealed; AllowNullLiteral>]
+type internal PlanRun() =
+    member val Cells = ConcurrentDictionary<Hash, Cell>()
+    member val Steps = ResizeArray<Step>()
+    member val Shown = HashSet<Hash>()
+
+/// The evaluation of one node in a run or in a plan. It is the context of the frame of the code of the node:
+/// the loop finds there who made an effect.
+// The strand that runs the code of the node changes the fields. `Touched` is the exception: the code of a task
+// sets it.
+and [<Sealed; AllowNullLiteral>] internal Cell(node: Node, plan: PlanRun) =
+    let mutable claimed = 0
+
+    [<VolatileField>]
+    let mutable touched = false
+
+    member _.Node = node
+
+    /// The plan, or null in a run.
+    member _.Plan = plan
+
+    member _.Dry = not (isNull plan)
+
+    /// True for the one caller that evaluates the node. Each other caller waits for `Done`.
+    member _.Claim() : bool = Interlocked.CompareExchange(&claimed, 1, 0) = 0
+
+    member val Done = TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    /// The cell that evaluates this node as a part of its own evaluation, or null for the node of `Engine.Run`.
+    member val Parent: Cell = null with get, set
+
+    /// The strand that runs the code of the node.
+    member val Strand: Strand = null with get, set
+
+    /// The stamp of the output, when the sink has a complete output that the run can use.
+    member val Stamp: Stamp option = None with get, set
+
+    /// The reads of the stamp, while the code runs for the check of these reads.
+    member val Recorded: Read[] = Array.empty with get, set
+
+    /// True while each read of the code got the content of the stamp.
+    member val Replaying = false with get, set
+
+    /// The reads of this evaluation: the nodes in the arguments first.
+    member val Reads = ResizeArray<Read>()
+
+    /// The keys of `Reads`, and of each node in the arguments.
+    member val Seen = HashSet<Hash>()
+
+    /// False in a plan, when the content of a node in the arguments is not known.
+    member val ArgsKnown = true with get, set
+
+    /// For the log: the name, the key, the content and the value of a source, for each read.
+    member val Entries = ResizeArray<struct (string * Hash * Hash * obj)>()
+
+    /// The nodes that the code read and that are not in the arguments.
+    member val Extra = ResizeArray<Node>()
+
+    /// True when the engine stopped the code: `Verdict` says why.
+    member val CutOff = false with get, set
+
+    member val Verdict = Reuse with get, set
+
+    /// True after the engine started the code.
+    member val Started = false with get, set
+
+    /// Why the node builds, or why a plan does not know its action.
+    member val Why = "" with get, set
+
+    /// True after the code started to change the output.
+    member _.Touched
+        with get () = touched
+        and set (value: bool) = touched <- value
+
+    member val Busy = 0L with get, set
+    member val Waited = 0L with get, set
+    member val Mark = 0L with get, set
+
+    /// True while the node holds a place of its limit.
+    member val Held = false with get, set
+
+    /// The scratch folder, when the code asked for it.
+    member val Scratch: string = null with get, set
+
+    /// Adds the time since the last call to the time of the code, or to the time of the waits.
+    member cell.Lap(busy: bool) =
+        let now = Stopwatch.GetTimestamp()
+
+        if busy then
+            cell.Busy <- cell.Busy + (now - cell.Mark)
+        else
+            cell.Waited <- cell.Waited + (now - cell.Mark)
+
+        cell.Mark <- now
+
+    interface IFrameContext with
+        member cell.Scheduler = cell.Strand :> Scheduler
+
+/// The parts of the code of the engine.
+module internal Run =
+    /// `code` as a callee: a frame of its own.
+    let call (code: Etl<'T>) : Etl<'T> =
+        Etl.perform (Op.Call(fun context -> deferDynamic context code.Code))
+
+    /// Each code at the same time.
+    let fork (codes: Etl<'T>[]) : Etl<'T[]> =
+        etl {
+            let starts = codes |> Array.map (fun code -> fun (context: IFrameContext) -> deferDynamic context code.Code)
+            let! (results: obj[]) = Etl.perform (Op.Fork starts)
+            return Array.map unbox<'T> results
+        }
+
+    let ready (value: obj) : Lazy<Task<obj>> = Lazy<Task<obj>>(Task.FromResult value)
+
+    let failed (failure: exn) : Outcome =
+        { Content = None
+          Value = null
+          Failure = failure }
+
+    /// The outcome of a node that builds, in a plan.
+    let notKnown: Outcome =
+        { Content = None
+          Value = null
+          Failure = null }
+
+    /// The content of a node in the arguments that failed, for the hash of a node with no sink.
+    let failedContent = Hash.ofText "fetl-failed"
 
 /// One run of a pipeline. An engine reads each source one time and keeps each value that it got: make a new
 /// engine to read the sources again.
 /// `maxParallel` is the largest number of nodes whose code runs at the same time. Code that waits for a task or
-/// for a different node is not in that number.
+/// for a different node is not in that number. A `Limit` is a second limit for some nodes.
 /// `log`, when given, gets one JSON file for each output that the run builds: the name, the arguments and the
-/// content hashes of the nodes that the output is made from.
+/// content hashes of what the code read.
 /// `cancellationToken` stops the run. After its cancellation, the engine starts no code, and code that waits gets
 /// OperationCanceledException at the place where it waits: its `finally` and `use` then run. The run ends with
 /// that exception. A node that stopped has no stamp, and the next run builds it.
@@ -78,25 +314,24 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
         match workFolder with
         | Some folder -> Path.Combine(folder, "work", node.Slot.Key)
         | None -> null
+
     let parameters = ConcurrentDictionary<string, obj>()
-    let handlers = ConcurrentDictionary<Type, obj -> Task<obj>>()
+    // The handler of a type of effect, and true when the output is made from its answer.
+    let handlers = ConcurrentDictionary<Type, struct ((obj -> Task<obj>) * bool)>()
     let steps = ConcurrentQueue<Step>()
+    let events = ConcurrentQueue<RunEvent>()
+    // The handlers of `OnEvent`. A lock on `events` guards the list, and gives the handlers one event at a time.
+    let mutable listeners: (RunEvent -> unit) list = []
+    let forced = ConcurrentDictionary<Hash, unit>()
 
-    // One entry for each id: two equal nodes are one node for the run, and its code runs one time.
-    let outputs = ConcurrentDictionary<Hash, Lazy<Task<Output>>>()
-    let values = ConcurrentDictionary<Hash, Lazy<Task<obj>>>()
+    // One cell for each id: two equal nodes are one node for the run, and its code runs one time.
+    let cells = ConcurrentDictionary<Hash, Cell>()
 
-    let once (table: ConcurrentDictionary<Hash, Lazy<Task<'R>>>) (node: Node) (make: unit -> Task<'R>) : Task<'R> =
-        table.GetOrAdd(node.Id, (fun _ -> lazy (make ()))).Value
+    // The waits of a cell for a node that a different caller evaluates: the cell that waits, and the cell of
+    // that node. A lock on the list guards it.
+    let waits = List<struct (Cell * Cell)>()
 
-    let record (node: Node) (action: Action) (content: Hash) (seconds: float) =
-        steps.Enqueue
-            { Node = node
-              Action = action
-              Content = Some content
-              Seconds = seconds }
-
-    // The failure of a node stays the failure of that node in each node that needs it. A cancellation is not
+    // The failure of a node stays the failure of that node in each node that reads it. A cancellation is not
     // the failure of a node.
     let failureOf (node: Node) (cause: exn) : exn =
         match cause with
@@ -104,49 +339,262 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
         | :? OperationCanceledException when token.IsCancellationRequested -> cause
         | _ -> NodeFailedException(node, cause)
 
-    let handlerOf (effect: obj) : (obj -> Task<obj>) option =
+    let handlerOf (effect: obj) : struct ((obj -> Task<obj>) * bool) voption =
         // A case of a union has a type of its own, below the type of the union.
         let mutable effectType = effect.GetType()
-        let mutable handler = Unchecked.defaultof<obj -> Task<obj>>
+        let mutable handler = Unchecked.defaultof<struct ((obj -> Task<obj>) * bool)>
 
         while not (isNull effectType) && not (handlers.TryGetValue(effectType, &handler)) do
             effectType <- effectType.BaseType
 
-        if isNull effectType then None else Some handler
+        if isNull effectType then ValueNone else ValueSome handler
 
-    let checkDeclared (node: Node) (dep: Node) =
-        if not (node.Deps |> Array.exists (fun declared -> declared.Id = dep.Id)) then
-            invalidOp
-                $"The node '{node}' needs the node '{dep}', which is not in its arguments. Add '{dep.Name}' to the arguments of '{node.Name}': the engine runs a node again only for a change in its arguments."
+    /// An event of a run. A plan has no events of its own.
+    // The lock makes the sequence of the handlers the sequence of `events`, with times that do not go back.
+    let emit (cell: Cell) (kind: EventKind) =
+        if not cell.Dry then
+            lock events (fun () ->
+                let event =
+                    { Time = DateTime.UtcNow
+                      Node = cell.Node
+                      Kind = kind }
 
-    let writeLog (node: Node) (inputs: Hash) (content: Hash) (deps: (Node * Hash * obj)[]) (seconds: float) : Task =
+                events.Enqueue event
+
+                for listener in listeners do
+                    try
+                        listener event
+                    with _ ->
+                        // A logger must not stop a run, and this code has no place to give the failure to.
+                        ())
+
+    let record (cell: Cell) (action: Action) (content: Hash option) =
+        let step =
+            { Node = cell.Node
+              Action = action
+              Content = content
+              Seconds = (if cell.Dry then 0.0 else float cell.Busy / float Stopwatch.Frequency)
+              Waited = (if cell.Dry then 0.0 else float cell.Waited / float Stopwatch.Frequency)
+              Reads = List.ofSeq cell.Extra
+              Ran =
+                (if not cell.Started then NotStarted
+                 elif cell.CutOff then Stopped
+                 else ToEnd)
+              Why =
+                (match action with
+                 | Build
+                 | Unknown -> cell.Why
+                 | _ -> "") }
+
+        if cell.Dry then
+            cell.Plan.Steps.Add step
+        else
+            steps.Enqueue step
+            emit cell (Ended step)
+
+    /// The outcome of a node that failed, with its event.
+    let failed (cell: Cell) (failure: exn) : Outcome =
+        emit cell (Failed failure)
+        Run.failed failure
+
+    /// The value of an output of the sink, at its first use.
+    let loaderOf (node: Node) : Lazy<Task<obj>> =
+        lazy
+            (task {
+                try
+                    return! (node.Ops.Load node.Slot).WaitAsync token
+                with cause ->
+                    return raise (failureOf node cause)
+            })
+
+    /// True when `above` is `cell`, or evaluates `cell` as a part of its own evaluation.
+    let isAbove (above: Cell) (cell: Cell) : bool =
+        let mutable current = cell
+        let mutable found = false
+
+        while not found && not (isNull current) do
+            if obj.ReferenceEquals(current, above) then
+                found <- true
+            else
+                current <- current.Parent
+
+        found
+
+    /// Before `waiter` waits for `target`, a node that a different caller evaluates: the failure of a cycle, or
+    /// nothing with the wait in `waits`. `target` cannot end when it is above `waiter`, or when a cell below it
+    /// waits for a node that cannot end.
+    let waitFor (waiter: Cell) (target: Cell) : exn option =
+        if isNull waiter then
+            None
+        else
+            lock waits (fun () ->
+                let seen = HashSet<Cell>(HashIdentity.Reference)
+                let pending = Stack<Cell>()
+                pending.Push target
+                let mutable cycle = false
+
+                while not cycle && pending.Count > 0 do
+                    let cell = pending.Pop()
+
+                    if seen.Add cell then
+                        if isAbove cell waiter then
+                            cycle <- true
+                        else
+                            for struct (from, onto) in waits do
+                                if isAbove cell from then
+                                    pending.Push onto
+
+                if cycle then
+                    // When `target` is above `waiter`: the names from `target` down to `waiter`.
+                    let names = List<string>()
+
+                    if isAbove target waiter then
+                        let mutable current = waiter
+
+                        while not (obj.ReferenceEquals(current, target)) do
+                            names.Add $"'{current.Node}'"
+                            current <- current.Parent
+
+                        names.Add $"'{target.Node}'"
+                        names.Reverse()
+
+                    let path = if names.Count > 2 then " through " + String.concat ", " names else ""
+
+                    Some(
+                        InvalidOperationException
+                            $"The node '{waiter.Node}' needs the node '{target.Node}', and '{target.Node}' needs '{waiter.Node}'{path}. The run would not end."
+                        :> exn
+                    )
+                else
+                    waits.Add(struct (waiter, target))
+                    None)
+
+    let waited (waiter: Cell) (target: Cell) =
+        lock waits (fun () -> waits.Remove(struct (waiter, target)) |> ignore)
+
+    /// The engine stops the code of the cell: this is the failure of the effect that the code waits for.
+    let stop (cell: Cell) (verdict: Action) : unit =
+        cell.CutOff <- true
+        cell.Verdict <- verdict
+        raise (Cutoff())
+
+    /// The code of the cell starts to change its output.
+    let touch (cell: Cell) : unit =
+        if cell.CutOff then
+            // The code caught the stop, and now writes.
+            raise (Cutoff())
+        elif cell.Dry then
+            // A plan writes nothing. Code that writes before its last read builds in each run.
+            cell.Why <- "the code changes the output before its last read"
+            stop cell Build
+        else
+            cell.Touched <- true
+
+    /// One read of the code of a cell, with the content that it got: nothing in a plan, for a node that builds.
+    /// `node` is the node that the code read, or nothing for an effect. `subject` names the content for a person.
+    // The check of a stamp is here. While each read gets the content of the stamp, the code makes the reads of
+    // the last build again. After the last read of the stamp, the output is current: the engine stops the code.
+    let note (cell: Cell) (key: Hash) (content: Hash option) (node: Node voption) (subject: string) : unit =
+        if cell.Seen.Add key then
+            match node with
+            | ValueSome node -> cell.Extra.Add node
+            | ValueNone -> ()
+
+            match content with
+            | None ->
+                cell.Why <- $"{subject} is not known before a run"
+                stop cell Unknown
+            | Some content ->
+                let index = cell.Reads.Count
+                cell.Reads.Add { Key = key; Content = content }
+
+                if cell.Replaying then
+                    let recorded = cell.Recorded
+
+                    if index < recorded.Length && recorded[index].Key = key && recorded[index].Content = content then
+                        if index = recorded.Length - 1 then
+                            if cell.Touched then
+                                // The code wrote before its last read: the output is not the output of the stamp.
+                                cell.Replaying <- false
+                                cell.Why <- "the code changed the output before its last read"
+                            else
+                                stop cell Reuse
+                    else
+                        // A different read, or a different content: from here, the code builds.
+                        cell.Replaying <- false
+
+                        cell.Why <-
+                            if index < recorded.Length && recorded[index].Key = key then
+                                $"{subject} is different"
+                            else
+                                "the reads of the code are different from the reads of the last build"
+
+                        if cell.Dry then
+                            stop cell Build
+
+    /// The nodes in the arguments are the first reads of a node. The result is a failure that stops the node
+    /// before its code, or null.
+    let argsOf (cell: Cell) (args: Outcome[]) : exn =
+        let node = cell.Node
+        let mutable failure: exn = null
+
+        for i in 0 .. args.Length - 1 do
+            let dep = node.Deps[i]
+            let outcome = args[i]
+            cell.Seen.Add dep.Id |> ignore
+
+            if not (isNull outcome.Failure) then
+                // The code of a node with no sink can catch the failure where it reads the node. A node with a
+                // sink has no trace for an output that is made with a failure.
+                if isNull failure && (node.IsStored || outcome.Failure :? OperationCanceledException) then
+                    failure <- outcome.Failure
+
+                cell.Reads.Add { Key = dep.Id; Content = Run.failedContent }
+            else
+                match outcome.Content with
+                | Some content ->
+                    cell.Reads.Add { Key = dep.Id; Content = content }
+                    let value = if dep.IsSource then outcome.Value.Value.Result else null
+                    cell.Entries.Add(struct (dep.Name, dep.Id, content, value))
+                | None ->
+                    if cell.ArgsKnown then
+                        cell.Why <- $"the content of '{dep}' is not known before a run"
+
+                    cell.ArgsKnown <- false
+
+        failure
+
+    let writeLog (cell: Cell) (trace: FeTL.Trace) (content: Hash) : Task =
         match log with
         | None -> Task.CompletedTask
         | Some store ->
+            let node = cell.Node
+
             store.Write(
                 "_fetl/" + node.Slot.Path "json",
                 fun stream ->
                     use writer = new Utf8JsonWriter(stream, JsonWriterOptions(Indented = true))
                     writer.WriteStartObject()
                     writer.WriteString("name", node.Name)
-                    writer.WriteNumber("version", node.Version)
                     writer.WriteString("id", node.Id.Value)
                     writer.WriteString("args", node.Args)
-                    writer.WriteString("inputs", inputs.Value)
+                    writer.WriteString("inputs", trace.Inputs.Value)
                     writer.WriteString("content", content.Value)
                     writer.WriteString("built", DateTime.UtcNow.ToString "O")
-                    writer.WriteNumber("seconds", seconds)
+                    writer.WriteString("why", cell.Why)
+                    writer.WriteNumber("seconds", float cell.Busy / float Stopwatch.Frequency)
+                    writer.WriteNumber("waited", float cell.Waited / float Stopwatch.Frequency)
                     writer.WriteStartArray "deps"
 
-                    for dep, depContent, value in deps do
+                    for struct (name, key, read, value) in cell.Entries do
                         writer.WriteStartObject()
-                        writer.WriteString("name", dep.Name)
-                        writer.WriteString("id", dep.Id.Value)
-                        writer.WriteString("content", depContent.Value)
+                        writer.WriteString("name", name)
+                        writer.WriteString("id", key.Value)
+                        writer.WriteString("content", read.Value)
 
                         // The value of a source is small. It says why the content is different: the value of a
                         // parameter, the size and the time of a file.
-                        if dep.IsSource then
+                        if not (isNull value) then
                             let text = Hash.canonical value
                             writer.WriteString("value", (if text.Length > 500 then text.Substring(0, 500) else text))
 
@@ -159,327 +607,843 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
             )
             :> Task
 
-    /// Makes the output of a node current, and gives its content hash.
-    /// The engine does this for each node in the arguments first. Then, for a stored node, it compares the hash
-    /// of their content hashes with the stamp of the output: the code runs only if they are different.
-    let rec outputOf (node: Node) : Task<Output> =
-        once outputs node (fun () ->
-            task {
-                let! deps = Task.WhenAll(Array.map outputOf node.Deps)
-                let contents = deps |> Array.map (fun dep -> dep.Content)
-
-                if node.IsSource then
-                    let watch = Stopwatch.StartNew()
-                    let! value = valueOf node
-
-                    let content =
-                        try
-                            Hash.ofValue value
-                        with cause ->
-                            raise (failureOf node cause)
-
-                    record node Probe content watch.Elapsed.TotalSeconds
-                    return { Content = content; Built = None }
-                elif not node.IsStored then
-                    // The code does not run for this hash: a node with no sink changes when a node before it
-                    // changes.
-                    let content =
-                        Hash.combine (seq {
-                            node.Id
-                            yield! contents
-                        })
-
-                    return { Content = content; Built = None }
-                else
-                    try
-                        let inputs = Hash.combine contents
-                        let! stamp = (node.Ops.Stamp node.Slot).WaitAsync token
-
-                        match stamp with
-                        | Some stamp when stamp.Inputs = inputs ->
-                            record node Reuse stamp.Content 0.0
-                            return { Content = stamp.Content; Built = None }
-                        | _ ->
-                            let watch = Stopwatch.StartNew()
-                            let! result = run node
-                            // After a cancellation the engine does not wait for the sink. A sink that
-                            // continues gives a complete output with its stamp, which is correct.
-                            let! saved, content = (node.Ops.Save node.Slot inputs result).WaitAsync token
-
-                            if log.IsSome then
-                                let! logged = Task.WhenAll(Array.map logged node.Deps)
-                                do! writeLog node inputs content logged watch.Elapsed.TotalSeconds
-
-                            record node Build content watch.Elapsed.TotalSeconds
-                            return { Content = content; Built = Some saved }
-                    with cause ->
-                        return raise (failureOf node cause)
-            })
-
-    and logged (dep: Node) : Task<Node * Hash * obj> =
-        task {
-            let! output = outputOf dep
-
-            if dep.IsSource then
-                let! value = valueOf dep
-                return dep, output.Content, value
-            else
-                return dep, output.Content, null
-        }
-
-    and valueOf (node: Node) : Task<obj> =
-        once values node (fun () ->
-            task {
-                if node.IsSource then
-                    return! run node
-                elif node.IsStored then
-                    let! output = outputOf node
-
-                    match output.Built with
-                    | Some value -> return value
-                    | None ->
-                        try
-                            return! (node.Ops.Load node.Slot).WaitAsync token
-                        with cause ->
-                            return raise (failureOf node cause)
-                else
-                    let! output = outputOf node
-                    let watch = Stopwatch.StartNew()
-                    let! value = run node
-                    record node Compute output.Content watch.Elapsed.TotalSeconds
-                    return value
-            })
-
-    /// Runs the code of a node to its end. The code is a frame of EffectfulCode: it runs until it waits for an
-    /// effect, the engine answers the effect, and the code continues.
-    and run (node: Node) : Task<obj> =
-        // `Task.Run`: the nodes in the arguments of one node then start on different threads.
-        Task.Run<obj>(fun () ->
-            task {
-                // The scratch folder is made when the code asks for it the first time.
-                let scratch = lazy (scratchOf node)
-
-                try
-                    token.ThrowIfCancellationRequested()
-                    // A scheduler is the context of a frame. The engine does not use its loop: an answer can be
-                    // a task, and that loop does not wait for a task.
-                    let frame = node.Ops.Start(Scheduler())
-                    let mutable result: obj = null
-                    let mutable running = true
-
-                    while running do
-                        // This wait has no token: code that got a cancellation must make its next step, which
-                        // runs its `finally` blocks.
-                        do! gate.WaitAsync()
-
-                        try
-                            frame.MoveNext()
-                        finally
-                            gate.Release() |> ignore
-
-                        if frame.IsDone then
-                            result <- frame.Value
-                            running <- false
-                        else
-                            // A failure of the answer is raised in the code, at the place of the effect.
-                            let mutable failure: exn = null
-
-                            try
-                                let! answer = (answer node scratch frame.Value).WaitAsync token
-                                frame.Resume answer
-                            with cause ->
-                                failure <- cause
-
-                            if not (isNull failure) then
-                                frame.Fail failure
-
-                    removeScratch scratch
-                    return result
-                with cause ->
-                    removeScratch scratch
-                    return raise (failureOf node cause)
-            })
-
-    and removeScratch (scratch: Lazy<string>) =
-        if scratch.IsValueCreated then
+    let removeScratch (cell: Cell) =
+        if not (isNull cell.Scratch) then
             try
-                Directory.Delete(scratch.Value, true)
+                Directory.Delete(cell.Scratch, true)
             with _ ->
                 // A file that a process holds stays. It has no effect on a result.
                 ()
 
-    and answer (node: Node) (scratch: Lazy<string>) (effect: obj) : Task<obj> =
-        match effect with
-        | :? Effect as effect ->
+            cell.Scratch <- null
+
+    // The node holds a place of its limit while its code and its sink run, but not while it waits for a
+    // different node: two nodes with one limit then cannot stop each other.
+    let release (cell: Cell) =
+        match cell.Node.Limit with
+        | Some limit when cell.Held ->
+            cell.Held <- false
+            limit.Gate.Release() |> ignore
+        | _ -> ()
+
+    let hold (cell: Cell) (token: CancellationToken) : Etl<unit> =
+        etl {
+            match cell.Node.Limit with
+            | Some limit ->
+                do! limit.Gate.WaitAsync token
+                cell.Held <- true
+            | None -> ()
+        }
+
+    /// The Probe steps of a source and of the sources in its arguments, for a plan.
+    let rec show (plan: PlanRun) (node: Node) : unit =
+        if plan.Shown.Add node.Id then
+            Array.iter (show plan) node.Deps
+
+            match cells.TryGetValue node.Id with
+            | true, cell when cell.Done.Task.IsCompletedSuccessfully && isNull cell.Done.Task.Result.Failure ->
+                plan.Steps.Add
+                    { Node = node
+                      Action = Probe
+                      Content = cell.Done.Task.Result.Content
+                      Seconds = 0.0
+                      Waited = 0.0
+                      Reads = []
+                      Ran = ToEnd
+                      Why = "" }
+            | _ -> ()
+
+    /// Gives the result of a task to the frame that waits for it.
+    let deliver (frame: Frame) (source: Task<obj>) =
+        try
+            frame.Resume(source.GetAwaiter().GetResult())
+        with cause ->
+            frame.Fail cause
+
+    /// Runs the frames of a strand until the strand ends, or waits for a task. A frame is the code of a node or
+    /// the code of the engine. The loop continues with the callee of a frame, and gives the result of a frame
+    /// that ended to its caller: the CLR stack does not grow with the depth of the calls.
+    let rec drive (strand: Strand) : unit =
+        try
+            let mutable frame = strand.Current
+            let mutable running = true
+
+            while running do
+                // The code of a node is the context of its frame. The other frames are the code of the engine.
+                let cell =
+                    match frame.Context with
+                    | :? Cell as cell -> cell
+                    | _ -> null
+
+                if not (isNull cell) && not strand.HasPlace && not (gate.Wait 0) then
+                    // This wait has no token: code that got a cancellation must make its next step, which runs
+                    // its `finally` blocks.
+                    strand.Current <- frame
+                    running <- false
+
+                    gate
+                        .WaitAsync()
+                        .ContinueWith(
+                            (fun (_: Task) ->
+                                strand.HasPlace <- true
+                                drive strand),
+                            CancellationToken.None,
+                            TaskContinuationOptions.None,
+                            TaskScheduler.Default
+                        )
+                    |> ignore
+                else
+                    let mutable failure: exn = null
+
+                    if isNull cell then
+                        try
+                            frame.MoveNext()
+                        with cause ->
+                            failure <- cause
+                    else
+                        cell.Lap false
+
+                        try
+                            try
+                                frame.MoveNext()
+                            with cause ->
+                                failure <- cause
+                        finally
+                            strand.HasPlace <- false
+                            gate.Release() |> ignore
+                            cell.Lap true
+
+                    if not (isNull failure) then
+                        // The failure of code is the failure of the effect that its caller waits for.
+                        let caller = frame.Caller
+
+                        if isNull caller then
+                            running <- false
+                            strand.Done.SetException failure
+                        else
+                            caller.Fail failure
+                            frame <- caller
+                    elif frame.IsDone then
+                        let result = frame.Value
+                        let caller = frame.Caller
+                        frame.Release strand
+
+                        if isNull caller then
+                            running <- false
+                            strand.Done.SetResult result
+                        else
+                            caller.Resume result
+                            frame <- caller
+                    else
+                        match frame.Value with
+                        | :? Op as op ->
+                            match op with
+                            | Op.Call start ->
+                                let mutable callee: Frame = null
+
+                                try
+                                    callee <- start strand
+                                with cause ->
+                                    frame.Fail cause
+
+                                if not (isNull callee) then
+                                    callee.Caller <- frame
+                                    frame <- callee
+                            | Op.Fork starts ->
+                                let children =
+                                    starts
+                                    |> Array.map (fun start ->
+                                        let child = Strand()
+                                        child.Current <- start child
+                                        child)
+
+                                for child in children do
+                                    ThreadPool.UnsafeQueueUserWorkItem((fun (child: Strand) -> drive child), child, false)
+                                    |> ignore
+
+                                let all =
+                                    task {
+                                        let! results = Task.WhenAll(children |> Array.map (fun child -> child.Done.Task))
+                                        return box results
+                                    }
+
+                                if park strand frame all then
+                                    running <- false
+                        | effect when not (isNull cell) ->
+                            // The code of the engine answers the effect of the code of a node, as its callee.
+                            let callee = deferDynamic strand (answer cell effect).Code
+                            callee.Caller <- frame
+                            frame <- callee
+                        | :? Effect as effect ->
+                            match effect with
+                            | Effect.Await source ->
+                                if park strand frame source then
+                                    running <- false
+                            | _ -> frame.Fail(UnhandledEffect(effect.GetType().Name))
+                        | null -> frame.Fail(UnhandledEffect "null")
+                        | effect -> frame.Fail(UnhandledEffect(effect.GetType().Name))
+        with cause ->
+            // A fault of the engine: the run must end.
+            strand.Done.TrySetException cause |> ignore
+
+    /// The strand waits for a task with `frame`: true. A task that ended gives its result at once: false.
+    and park (strand: Strand) (frame: Frame) (source: Task<obj>) : bool =
+        if source.IsCompleted then
+            deliver frame source
+            false
+        else
+            strand.Current <- frame
+
+            // Not on the thread that ends the task: that thread can be in the loop of a different strand.
+            source.ContinueWith(
+                (fun (ended: Task<obj>) ->
+                    deliver frame ended
+                    drive strand),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default
+            )
+            |> ignore
+
+            true
+
+    /// The answer to an effect of the code of a node, as code. A failure of that code is raised in the code of
+    /// the node, at the place of the effect.
+    and answer (cell: Cell) (effect: obj) : Etl<obj> =
+        let node = cell.Node
+
+        if cell.CutOff then
+            // The code caught the stop of the engine: each effect after it stops the code again.
+            etl { return raise (Cutoff()) }
+        else
             match effect with
-            | Effect.Need dep ->
-                checkDeclared node dep
-                valueOf dep
-            | Effect.NeedAll(deps, pack) ->
-                Array.iter (checkDeclared node) deps
+            | :? Effect as effect ->
+                match effect with
+                | Effect.Need dep ->
+                    waiting
+                        cell
+                        (etl {
+                            let! outcome = read cell dep
+                            return! outcome.Value.Value
+                        })
+                | Effect.NeedAll(deps, pack) ->
+                    waiting
+                        cell
+                        (etl {
+                            Array.iter (checkRead cell) deps
+                            let! outcomes = all cell cell.Plan deps
 
-                task {
-                    let! values = Task.WhenAll(Array.map valueOf deps)
-                    return pack values
-                }
-            | Effect.Await source -> source
-            | Effect.Start start -> start token
-            | Effect.Slot -> Task.FromResult(box node.Slot)
-            | Effect.Scratch -> Task.FromResult(box scratch.Value)
-            | Effect.Workspace -> Task.FromResult(box (workspaceOf node))
-            | Effect.Param name ->
-                // A parameter is a source, thus its value is the content of a node in the arguments. A different
-                // node that reads the parameter directly would not run again for a new value.
-                if not node.IsSource || node.Name <> name then
-                    invalidOp $"The node '{node}' cannot read the parameter '{name}'. Put the node of the parameter in its arguments."
+                            for outcome in outcomes do
+                                if not (isNull outcome.Failure) then
+                                    raise outcome.Failure
 
-                match parameters.TryGetValue name with
-                | true, value -> Task.FromResult value
-                | _ -> invalidOp $"The parameter '{name}' has no value. Give it a value with Engine.Set before the run."
-        | null -> raise (UnhandledEffect "null")
-        | _ ->
-            match handlerOf effect with
-            | Some handler -> handler effect
-            | None -> raise (UnhandledEffect(effect.GetType().Name))
+                            for i in 0 .. deps.Length - 1 do
+                                noteNode cell deps[i] outcomes[i]
+
+                            let! values = Task.WhenAll(outcomes |> Array.map (fun outcome -> outcome.Value.Value))
+                            return pack values
+                        })
+                | Effect.Changes(dep, same, whole, delta) ->
+                    waiting
+                        cell
+                        (etl {
+                            let! outcome = read cell dep
+                            let current = outcome.Content.Value
+
+                            let old =
+                                match cell.Stamp with
+                                | Some stamp -> stamp.Trace.Reads |> Array.tryFind (fun read -> read.Key = dep.Id)
+                                | None -> None
+
+                            match old with
+                            | Some old when old.Content = current -> return same
+                            | Some old ->
+                                let! previous = (dep.Ops.Previous dep.Slot).WaitAsync token
+
+                                match previous with
+                                | Some(value, content) when content = old.Content ->
+                                    let! now = outcome.Value.Value
+                                    return delta value now
+                                | _ ->
+                                    let! now = outcome.Value.Value
+                                    return whole now
+                            | None ->
+                                let! now = outcome.Value.Value
+                                return whole now
+                        })
+                | Effect.Previous some ->
+                    etl {
+                        if cell.Touched then
+                            invalidOp $"The node '{node}' asked for its last output after it started to change the output."
+
+                        match cell.Stamp with
+                        | None ->
+                            cell.Lap true
+                            return null
+                        | Some _ ->
+                            let! value = (node.Ops.Load node.Slot).WaitAsync token
+                            cell.Lap true
+                            return some value
+                    }
+                | Effect.Await source -> work cell (fun () -> source)
+                | Effect.Start start -> work cell (fun () -> start token)
+                | Effect.Slot ->
+                    etl {
+                        // The code writes its output itself, and the engine does not see the write.
+                        touch cell
+                        cell.Lap true
+                        return box node.Slot
+                    }
+                | Effect.Place ->
+                    etl {
+                        cell.Lap true
+                        return box (node.Slot, (fun () -> touch cell))
+                    }
+                | Effect.Scratch ->
+                    etl {
+                        if isNull cell.Scratch then
+                            cell.Scratch <- scratchOf node
+
+                        cell.Lap true
+                        return box cell.Scratch
+                    }
+                | Effect.Workspace ->
+                    etl {
+                        cell.Lap true
+                        return box (workspaceOf node)
+                    }
+                | Effect.Param name ->
+                    etl {
+                        // A parameter is a source, thus its value is a read of each node that gets it. A
+                        // different node that reads the parameter directly would not run again for a new value.
+                        if not node.IsSource || node.Name <> name then
+                            invalidOp $"The node '{node}' cannot read the parameter '{name}'. Read the node of the parameter."
+
+                        cell.Lap true
+
+                        match parameters.TryGetValue name with
+                        | true, value -> return value
+                        | _ -> return invalidOp $"The parameter '{name}' has no value. Give it a value with Engine.Set before the run."
+                    }
+            | null -> etl { return raise (UnhandledEffect "null") }
+            | _ ->
+                match handlerOf effect with
+                | ValueSome(struct (handler, false)) -> work cell (fun () -> handler effect)
+                | ValueSome(struct (handler, true)) ->
+                    etl {
+                        // The answer is a read: the output is made from it.
+                        let! value = (handler effect).WaitAsync token
+                        let name = effect.GetType().Name
+                        let key = Hash.ofText $"fetl-effect|{effect.GetType().FullName}|{Hash.canonical effect}"
+                        let content = Hash.ofValue value
+
+                        if not (cell.Seen.Contains key) then
+                            cell.Entries.Add(struct (name, key, content, value))
+
+                        cell.Lap true
+                        note cell key (Some content) ValueNone $"the answer to the effect '{name}'"
+                        return value
+                    }
+                | ValueNone -> etl { return raise (UnhandledEffect(effect.GetType().Name)) }
+
+    /// A task that the code of a node waits for: its time is the time of the code.
+    and work (cell: Cell) (start: unit -> Task<obj>) : Etl<obj> =
+        etl {
+            try
+                let! value = (start ()).WaitAsync token
+                return value
+            finally
+                cell.Lap true
+        }
+
+    /// `code` waits for a different node: the node of the cell gives the place of its limit back for that time.
+    and waiting (cell: Cell) (code: Etl<obj>) : Etl<obj> =
+        etl {
+            release cell
+            let failure = ref (null: exn)
+            let result = ref (null: obj)
+
+            try
+                let! value = code
+                result.Value <- value
+            with cause ->
+                failure.Value <- cause
+
+            // No token, as for a place of `maxParallel`. Code that the engine stopped needs no place.
+            if not cell.CutOff then
+                do! hold cell CancellationToken.None
+
+            cell.Lap false
+
+            if not (isNull failure.Value) then
+                raise failure.Value
+
+            return result.Value
+        }
+
+    and checkRead (cell: Cell) (dep: Node) : unit =
+        // The content hash of a source must not need the code of a stored node: a plan runs the sources.
+        if cell.Node.IsSource && not dep.IsSource then
+            invalidOp $"The source '{cell.Node}' reads the node '{dep}', which is not a source."
+
+    and noteNode (cell: Cell) (dep: Node) (outcome: Outcome) : unit =
+        if not (cell.Seen.Contains dep.Id) then
+            match outcome.Content with
+            | Some content ->
+                let value = if dep.IsSource then outcome.Value.Value.Result else null
+                cell.Entries.Add(struct (dep.Name, dep.Id, content, value))
+            | None -> ()
+
+            note cell dep.Id outcome.Content (ValueSome dep) $"the content of '{dep}'"
+
+    /// One read of a node by the code of a cell: the node is made current, and the read goes to the trace. A
+    /// failure of the node is raised here.
+    and read (cell: Cell) (dep: Node) : Etl<Outcome> =
+        etl {
+            checkRead cell dep
+            let! outcome = Run.call (outputOf cell cell.Plan dep)
+
+            if not (isNull outcome.Failure) then
+                raise outcome.Failure
+
+            noteNode cell dep outcome
+            return outcome
+        }
+
+    /// The outcomes of nodes, which are evaluated at the same time. A plan evaluates them one after the other:
+    /// its steps then have a constant sequence.
+    and all (parent: Cell) (plan: PlanRun) (deps: Node[]) : Etl<Outcome[]> =
+        etl {
+            if deps.Length = 0 then
+                return Array.empty
+            elif deps.Length = 1 || not (isNull plan) then
+                let outcomes = Array.zeroCreate<Outcome> deps.Length
+
+                for i in 0 .. deps.Length - 1 do
+                    let! outcome = Run.call (outputOf parent plan deps[i])
+                    outcomes[i] <- outcome
+
+                return outcomes
+            else
+                return! Run.fork (deps |> Array.map (outputOf parent plan))
+        }
+
+    /// Makes a node current, and gives its outcome. `parent` is the cell that needs the node. The first caller
+    /// evaluates the node, and each other caller waits for it.
+    and outputOf (parent: Cell) (plan: PlanRun) (node: Node) : Etl<Outcome> =
+        etl {
+            // A source is the same in a plan and in a run: its code runs one time.
+            let dry = not (isNull plan) && not node.IsSource
+            let table = if dry then plan.Cells else cells
+            let cell = table.GetOrAdd(node.Id, (fun _ -> Cell(node, (if dry then plan else null))))
+
+            if cell.Claim() then
+                cell.Parent <- parent
+                let! outcome = evaluate cell
+                cell.Done.SetResult outcome
+
+                if not (isNull plan) && node.IsSource then
+                    show plan node
+
+                return outcome
+            elif cell.Done.Task.IsCompleted then
+                if not (isNull plan) && node.IsSource then
+                    show plan node
+
+                return cell.Done.Task.Result
+            else
+                match waitFor parent cell with
+                | Some failure -> return Run.failed failure
+                | None ->
+                    let! outcome = cell.Done.Task
+                    waited parent cell
+
+                    if not (isNull plan) && node.IsSource then
+                        show plan node
+
+                    return outcome
+        }
+
+    /// The evaluation of a node. A failure is in the outcome: this code raises nothing.
+    and evaluate (cell: Cell) : Etl<Outcome> =
+        etl {
+            let node = cell.Node
+
+            try
+                try
+                    token.ThrowIfCancellationRequested()
+                    // The nodes in the arguments, at the same time: they are the first reads of the node.
+                    let! args = all cell cell.Plan node.Deps
+                    let failure = argsOf cell args
+
+                    if not (isNull failure) then
+                        return failed cell failure
+                    elif node.IsSource then
+                        let! value = runBody cell
+                        let content = Hash.ofValue value
+                        record cell Probe (Some content)
+
+                        return
+                            { Content = Some content
+                              Value = Run.ready value
+                              Failure = null }
+                    elif not node.IsStored then
+                        return! compute cell
+                    else
+                        return! stored cell
+                with cause ->
+                    if cell.CutOff then
+                        return ended cell
+                    else
+                        return failed cell (failureOf node cause)
+            finally
+                release cell
+        }
+
+    /// The outcome of a cell whose code the engine stopped.
+    and ended (cell: Cell) : Outcome =
+        let node = cell.Node
+
+        if not node.IsStored then
+            // In a plan: the code read a node whose content is not known.
+            record cell Compute None
+            Run.notKnown
+        else
+            match cell.Verdict with
+            | Reuse ->
+                let content = cell.Stamp.Value.Content
+                record cell Reuse (Some content)
+
+                { Content = Some content
+                  Value = loaderOf node
+                  Failure = null }
+            | verdict ->
+                record cell verdict None
+                Run.notKnown
+
+    /// A node with no sink: its code runs one time in the run, and its value stays in the memory of the run.
+    // The content hash is made from what the code read.
+    and compute (cell: Cell) : Etl<Outcome> =
+        etl {
+            let node = cell.Node
+
+            if not cell.ArgsKnown then
+                record cell Compute None
+                return Run.notKnown
+            else
+                let! value = runBody cell
+
+                if cell.CutOff then
+                    return ended cell
+                else
+                    let content =
+                        Hash.combine (seq {
+                            node.Id
+
+                            for read in cell.Reads do
+                                read.Content
+                        })
+
+                    record cell Compute (Some content)
+
+                    return
+                        { Content = Some content
+                          Value = Run.ready value
+                          Failure = null }
+        }
+
+    /// A node with a sink: the code runs to its end only when a read of the stamp gets a different content.
+    and stored (cell: Cell) : Etl<Outcome> =
+        etl {
+            let node = cell.Node
+            let args = node.Deps.Length
+
+            let! stamp =
+                if forced.ContainsKey node.Id then
+                    Task.FromResult None
+                else
+                    (node.Ops.Stamp node.Slot).WaitAsync token
+
+            let inputs = Hash.combine (cell.Reads |> Seq.truncate args |> Seq.map (fun read -> read.Content))
+
+            // Why the node builds with no check of the reads of its code.
+            let whyNow () : string =
+                match stamp with
+                | None when forced.ContainsKey node.Id -> "the node is forced"
+                | None -> "the sink has no complete output"
+                | Some stamp ->
+                    let old = stamp.Trace.Reads
+
+                    let different =
+                        seq { 0 .. args - 1 }
+                        |> Seq.tryFind (fun i -> i >= old.Length || old[i] <> cell.Reads[i])
+
+                    match different with
+                    | Some i when i < old.Length && old[i].Key = cell.Reads[i].Key ->
+                        $"the content of '{node.Deps[i]}' is different"
+                    // A stamp of version 0.1.0 has no reads.
+                    | _ -> "the content of a node in the arguments is different"
+
+            match stamp with
+            | Some _ when not cell.ArgsKnown ->
+                // In a plan: a node in the arguments builds.
+                record cell Unknown None
+                return Run.notKnown
+            | Some stamp when stamp.Trace.Inputs = inputs ->
+                cell.Stamp <- Some stamp
+
+                if stamp.Trace.Reads.Length <= args then
+                    // The last build read only the nodes in the arguments: the code does not start.
+                    record cell Reuse (Some stamp.Content)
+
+                    return
+                        { Content = Some stamp.Content
+                          Value = loaderOf node
+                          Failure = null }
+                else
+                    // The last build read more: the code makes these reads again, and `note` compares them.
+                    cell.Recorded <- stamp.Trace.Reads
+                    cell.Replaying <- true
+                    let! value = runBody cell
+
+                    if cell.CutOff then
+                        return ended cell
+                    else
+                        if cell.Why = "" then
+                            cell.Why <- "the code ended before the last read of the last build"
+
+                        if cell.Dry then
+                            record cell Build None
+                            return Run.notKnown
+                        else
+                            return! save cell value
+            | _ when cell.Dry ->
+                cell.Why <- whyNow ()
+                record cell Build None
+                return Run.notKnown
+            | _ ->
+                // The stamp says what the last build read: `Etl.changes` and `Etl.previous` use it.
+                cell.Stamp <- stamp
+                cell.Why <- whyNow ()
+                let! value = runBody cell
+
+                if cell.CutOff then
+                    return ended cell
+                else
+                    return! save cell value
+        }
+
+    and save (cell: Cell) (value: obj) : Etl<Outcome> =
+        etl {
+            let node = cell.Node
+            let args = node.Deps.Length
+
+            let trace: FeTL.Trace =
+                { Inputs = Hash.combine (cell.Reads |> Seq.truncate args |> Seq.map (fun read -> read.Content))
+                  Reads = cell.Reads.ToArray() }
+
+            // After a cancellation the engine does not wait for the sink. A sink that continues gives a complete
+            // output with its stamp, which is correct.
+            let! (saved: obj, content: Hash) = (node.Ops.Save node.Slot trace value).WaitAsync token
+            cell.Lap true
+            do! writeLog cell trace content
+            record cell Build (Some content)
+
+            return
+                { Content = Some content
+                  Value = Run.ready saved
+                  Failure = null }
+        }
+
+    /// Runs the code of a node as a callee, to its end or to the stop of the engine: the failure is then
+    /// `Cutoff`, or the result is not used when the code caught that failure.
+    and runBody (cell: Cell) : Etl<obj> =
+        etl {
+            let node = cell.Node
+            token.ThrowIfCancellationRequested()
+            cell.Mark <- Stopwatch.GetTimestamp()
+            do! hold cell token
+            cell.Lap false
+            cell.Started <- true
+            emit cell Started
+
+            try
+                let! (value: obj) =
+                    Etl.perform (
+                        Op.Call(fun context ->
+                            cell.Strand <- context.Scheduler :?> Strand
+                            node.Ops.Start cell)
+                    )
+
+                return value
+            finally
+                removeScratch cell
+        }
+
+    /// Starts code in a strand of its own.
+    let start (code: Etl<obj>) : Task<obj> =
+        let strand = Strand()
+        strand.Current <- deferDynamic strand code.Code
+        ThreadPool.UnsafeQueueUserWorkItem((fun (strand: Strand) -> drive strand), strand, false) |> ignore
+        strand.Done.Task
+
+    /// The code of a run or of a plan for one node: its value, or null when `load` is false. The failure of the
+    /// node is the failure of this code.
+    // Not in a `task { }`: the compiler would make the two one state machine.
+    let rootOf (plan: PlanRun) (node: Node) (load: bool) : Etl<obj> =
+        etl {
+            let! outcome = outputOf null plan node
+
+            if not (isNull outcome.Failure) then
+                raise outcome.Failure
+
+            if load then
+                return! outcome.Value.Value
+            else
+                return null
+        }
 
     /// Gives the value of a parameter. Do this before the run reads the parameter.
     member _.Set(parameter: Node<'T>, value: 'T) : unit =
-        if values.ContainsKey parameter.Id then
+        if cells.ContainsKey parameter.Id then
             invalidOp $"The run read the parameter '{parameter.Name}' already. Make a new engine for a different value."
 
         parameters[parameter.Name] <- box value
 
     /// Plug point: the answer to an effect of type 'E, which code makes with `Etl.perform`. For a service that
     /// the code of a node uses, for example a connection to a database.
-    /// The engine does not know what the handler reads. Put all that changes the output in the arguments of the node.
+    /// The engine does not know what the handler reads. Put all that changes the output in the arguments of the
+    /// node, or answer with `HandleRead`.
     member _.Handle<'E, 'R>(handler: 'E -> Task<'R>) : unit =
-        handlers[typeof<'E>] <-
-            fun effect ->
-                task {
-                    let! answer = handler (unbox<'E> effect)
-                    return box answer
-                }
+        let answer (effect: obj) : Task<obj> =
+            task {
+                let! answer = handler (unbox<'E> effect)
+                return box answer
+            }
+
+        handlers[typeof<'E>] <- struct (answer, false)
+
+    /// Plug point: the answer to an effect of type 'E, as a read of the node whose code makes the effect. The
+    /// hash of the answer goes to the trace of the node: in a later run, the node builds when the handler gives
+    /// a different answer. For data that the pipeline does not make, where a source is not convenient: a row of a
+    /// table, the list of the objects below a prefix.
+    /// The effect and the answer must be values that `Hash.ofValue` accepts. The engine asks the handler in each
+    /// run that reads the node, also in a plan.
+    member _.HandleRead<'E, 'R>(handler: 'E -> Task<'R>) : unit =
+        let answer (effect: obj) : Task<obj> =
+            task {
+                let! answer = handler (unbox<'E> effect)
+                return box answer
+            }
+
+        handlers[typeof<'E>] <- struct (answer, true)
+
+    /// Builds a node in this run, also when its stamp is current. Do this before the run reads the node. If the
+    /// build gives the same content, the nodes after it do not run.
+    member _.Force(node: Node) : unit =
+        if not node.IsStored then
+            invalidArg "node" $"The node '{node}' has no sink. Only a node with a sink can be forced."
+
+        if cells.ContainsKey node.Id then
+            invalidOp $"The run read the node '{node}' already. Force it before the run reads it."
+
+        forced[node.Id] <- ()
 
     /// The value of a node. Before that, the engine makes current the output of each node that the value is made
     /// from.
     member _.Run(node: Node<'T>) : Task<'T> =
         task {
-            let! value = valueOf node
+            let! value = start (rootOf null node true)
             return unbox<'T> value
         }
 
     /// Makes the output of a node current, and does not load its value.
     member _.Ensure(node: Node) : Task<unit> =
         task {
-            let! _ = outputOf node
+            let! _ = start (rootOf null node false)
             return ()
         }
 
-    /// What a run does for `root`, with each node before the nodes that need it. A plan runs only the sources.
+    /// What a run does for `root`, with each node before the nodes that read it. A plan builds nothing and
+    /// writes nothing. It runs the sources. It runs the code of a node with no sink, and the code of a node that
+    /// read nodes outside its arguments in its last build, up to a read whose content is not known: it then
+    /// loads the values that this code gets.
     member _.Plan(root: Node) : Task<Step list> =
-        let contents = Dictionary<Hash, Hash option>()
-        let actions = Dictionary<Hash, Action>()
-        let sorted = ResizeArray<Node>()
-
-        // The content hash of a node, or nothing when it is known only after a node builds.
-        let rec visit (node: Node) : Task<Hash option> =
-            task {
-                if contents.ContainsKey node.Id then
-                    return contents[node.Id]
-                else
-                    let inputs = ResizeArray<Hash>()
-                    let mutable known = true
-
-                    for dep in node.Deps do
-                        match! visit dep with
-                        | Some content -> inputs.Add content
-                        | None -> known <- false
-
-                    let mutable content = None
-
-                    if node.IsSource then
-                        let! output = outputOf node
-                        actions[node.Id] <- Probe
-                        content <- Some output.Content
-                    elif not node.IsStored then
-                        if known then
-                            content <-
-                                Some(
-                                    Hash.combine (seq {
-                                        node.Id
-                                        yield! inputs
-                                    })
-                                )
-                    else
-                        let! stamp = node.Ops.Stamp node.Slot
-
-                        match stamp with
-                        | Some stamp when known && stamp.Inputs = Hash.combine inputs ->
-                            actions[node.Id] <- Reuse
-                            content <- Some stamp.Content
-                        | Some _ when not known -> actions[node.Id] <- Unknown
-                        | _ -> actions[node.Id] <- Build
-
-                    contents[node.Id] <- content
-                    sorted.Add node
-                    return content
-            }
-
-        // The code of a node with no sink runs only when a different node, or the caller, gets its value.
-        let needed = HashSet<Hash>()
-
-        let rec need (node: Node) =
-            if needed.Add node.Id && not node.IsSource && not node.IsStored then
-                actions[node.Id] <- Compute
-                Array.iter need node.Deps
+        let plan = PlanRun()
 
         task {
-            let! _ = visit root
-            need root
-
-            for node in sorted do
-                match actions.TryGetValue node.Id with
-                | true, (Build | Unknown) -> Array.iter need node.Deps
-                | _ -> ()
-
-            return
-                [ for node in sorted do
-                      match actions.TryGetValue node.Id with
-                      | true, action ->
-                          { Node = node
-                            Action = action
-                            Content = contents[node.Id]
-                            Seconds = 0.0 }
-                      | _ -> () ]
+            let! _ = start (rootOf plan root false)
+            return List.ofSeq plan.Steps
         }
 
     /// The steps that the run made until now, in the sequence of their end.
     member _.Steps: Step list = List.ofSeq steps
 
+    /// The events of the run until now, in their sequence: the start of the code of a node, the end of a node
+    /// with its step, and a failure. Read them while the run goes, or after it. `string event` is a line for a
+    /// log: the time, the action, the node, the time of the code, and why the node builds.
+    /// A plan adds events only for the sources: it runs them as a run does.
+    member _.Events: RunEvent list = List.ofSeq events
+
+    /// Attaches a handler that gets each event of the run at the time of the event, for example a logger:
+    /// `engine.OnEvent(fun event -> printfn "%O" event)`. Attach it before the run: a handler does not get the
+    /// events that occurred before. An engine can have more than one handler.
+    /// The engine calls the handlers for one event at a time, in the sequence of `Events`, on the thread that
+    /// makes the event. A node waits while a handler runs: a handler must be fast. The engine ignores the
+    /// failure of a handler: a logger cannot stop a run.
+    member _.OnEvent(handler: RunEvent -> unit) : unit =
+        lock events (fun () -> listeners <- listeners @ [ handler ])
+
 /// The graph of a pipeline: the nodes, and the arguments that are nodes.
 module Graph =
-    /// Each node that `roots` are made from, before the nodes that need it.
-    let nodes (roots: Node seq) : Node list =
+    // `more` gives the nodes that a node is made from in addition to its arguments. The stack is a list: a long
+    // chain of nodes must not be a deep recursion.
+    let private sorted (roots: Node seq) (more: Node -> Node seq) : Node list =
         let seen = HashSet<Hash>()
         let sorted = ResizeArray<Node>()
+        let pending = Stack<struct (Node * bool)>()
 
-        let rec visit (node: Node) =
-            if seen.Add node.Id then
-                Array.iter visit node.Deps
+        for root in Seq.rev (List.ofSeq roots) do
+            pending.Push(struct (root, false))
+
+        while pending.Count > 0 do
+            let struct (node, visited) = pending.Pop()
+
+            if visited then
                 sorted.Add node
+            elif seen.Add node.Id then
+                pending.Push(struct (node, true))
 
-        Seq.iter visit roots
+                for next in Seq.rev (Seq.append node.Deps (more node) |> List.ofSeq) do
+                    if not (seen.Contains next.Id) then
+                        pending.Push(struct (next, false))
+
         List.ofSeq sorted
 
+    /// Each node that `roots` are made from through their arguments, before the nodes that need it. The nodes
+    /// that code reads outside its arguments are not in it: they are known only after the code ran.
+    let nodes (roots: Node seq) : Node list = sorted roots (fun _ -> Seq.empty)
+
     /// The graph as a Mermaid flowchart. A node that is in `steps` shows its action: give the result of
-    /// `Engine.Plan` or `Engine.Steps`, or an empty list for the graph only.
+    /// `Engine.Plan` or `Engine.Steps`, or an empty list for the graph of the arguments only. A node that the
+    /// code of a step read outside its arguments has a dotted arrow to the node of that step.
     let mermaid (roots: Node seq) (steps: Step seq) : string =
-        let all = nodes roots
-        let index = all |> List.mapi (fun i node -> node.Id, i) |> dict
         let actions = Dictionary<Hash, Action>()
+        let reads = Dictionary<Hash, Node list>()
 
         for step in steps do
             actions[step.Node.Id] <- step.Action
+
+            if not step.Reads.IsEmpty then
+                reads[step.Node.Id] <- step.Reads
+
+        let readsOf (node: Node) : Node seq =
+            match reads.TryGetValue node.Id with
+            | true, read -> Seq.ofList read
+            | _ -> Seq.empty
+
+        let all = sorted roots readsOf
+        let index = all |> List.mapi (fun i node -> node.Id, i) |> dict
 
         let text = StringBuilder("flowchart LR\n")
 
@@ -492,12 +1456,19 @@ module Graph =
                   | true, action -> $"({action})".ToLowerInvariant()
                   | _ -> () ]
 
-            let shape = if node.IsSource then ("([", "])") elif node.IsStored then ("[", "]") else ("(", ")")
+            let shape =
+                if node.IsSource then ("([", "])")
+                elif node.IsStored then ("[", "]")
+                else ("(", ")")
+
             let joined = String.concat "<br/>" lines
             text.Append($"    n{index[node.Id]}{fst shape}\"{joined}\"{snd shape}\n") |> ignore
 
         for node in all do
             for dep in node.Deps do
                 text.Append($"    n{index[dep.Id]} --> n{index[node.Id]}\n") |> ignore
+
+            for read in readsOf node do
+                text.Append($"    n{index[read.Id]} -.-> n{index[node.Id]}\n") |> ignore
 
         text.ToString()

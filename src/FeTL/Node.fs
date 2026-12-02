@@ -45,37 +45,69 @@ type Slot =
 type Sink<'T> =
     {
         /// The stamp of the output of the slot, or nothing when the sink has no complete output.
-        /// The code of the node does not run when the stamp has the hash of the inputs of this run.
+        /// The code of the node does not run to its end when the reads of the stamp get the same content in this run.
         Stamp: Slot -> Task<Stamp option>
-        /// Keeps the result of the code of the node, with the hash of the inputs that it is made from.
+        /// Keeps the result of the code of the node, with the trace of the build: what the result is made from.
         /// The results are the value that the other nodes get, and the hash of the content of the output.
         /// Equal outputs must have equal hashes: the nodes after this node then do not run again. A sink that
         /// cannot make such a hash gives a new hash each time.
         /// `Save` must make the old stamp not valid before it changes the output.
-        Save: Slot -> Hash -> 'T -> Task<'T * Hash>
+        Save: Slot -> Trace -> 'T -> Task<'T * Hash>
         /// The value of an output that has a stamp.
         Load: Slot -> Task<'T>
+        /// The version of the output before the current one, with its content hash, or nothing when the sink
+        /// does not keep it: see `Sink.noPrevious`. `Etl.changes` makes a delta only from this version.
+        Previous: Slot -> Task<('T * Hash) option>
     }
 
 module Sink =
-    /// The sink of a value that a codec writes to a file of a store.
-    let file (store: IStore) (codec: Codec<'T>) : Sink<'T> =
+    /// `Previous` of a sink that keeps only the current version.
+    let noPrevious (_: Slot) : Task<('T * Hash) option> = Task.FromResult None
+
+    let private files (store: IStore) (codec: Codec<'T>) (keep: bool) : Sink<'T> =
+        let load (key: string) : Task<'T> =
+            task {
+                use! stream = store.OpenRead key
+                return! codec.Read stream
+            }
+
+        let previousKey (slot: Slot) = slot.Path("previous." + codec.Ext)
+
         { Stamp = fun slot -> Stamp.read store (slot.Path codec.Ext)
           Save =
-            fun slot inputs value ->
+            fun slot trace value ->
                 task {
                     let key = slot.Path codec.Ext
+
+                    if keep then
+                        do! Stamp.keep store key (previousKey slot)
+
                     do! Stamp.clear store key
                     let! content = store.Write(key, (fun stream -> codec.Write stream value))
-                    do! Stamp.write store key { Inputs = inputs; Content = content }
+                    do! Stamp.write store key { Trace = trace; Content = content }
                     return value, content
                 }
-          Load =
+          Load = fun slot -> load (slot.Path codec.Ext)
+          Previous =
             fun slot ->
-                task {
-                    use! stream = store.OpenRead(slot.Path codec.Ext)
-                    return! codec.Read stream
-                } }
+                if not keep then
+                    noPrevious slot
+                else
+                    task {
+                        match! Stamp.read store (previousKey slot) with
+                        | None -> return None
+                        | Some stamp ->
+                            let! value = load (previousKey slot)
+                            return Some(value, stamp.Content)
+                    } }
+
+    /// The sink of a value that a codec writes to a file of a store.
+    let file (store: IStore) (codec: Codec<'T>) : Sink<'T> = files store codec false
+
+    /// The same sink, which also keeps the version before the current one: a second file with `previous` before
+    /// its extension. `Etl.changes` then gives the difference between the two versions. For a value that is a
+    /// collection, for example a set of names.
+    let fileWithPrevious (store: IStore) (codec: Codec<'T>) : Sink<'T> = files store codec true
 
 /// The code of a node, as a value: the result of `etl { ... }`.
 // The code is a field of a value, thus it runs in the dynamic mode of EffectfulCode (`deferDynamic`), with no
@@ -86,20 +118,36 @@ type Etl<'T> = { Code: EffectfulCode<'T> }
 type internal NodeOps =
     { Stamp: Slot -> Task<Stamp option>
       Load: Slot -> Task<obj>
-      Save: Slot -> Hash -> obj -> Task<obj * Hash>
+      Save: Slot -> Trace -> obj -> Task<obj * Hash>
+      Previous: Slot -> Task<(obj * Hash) option>
       Start: IFrameContext -> Frame }
+
+/// A second limit for the nodes that share it, for example the nodes that open a large store. `places` is the
+/// largest number of these nodes whose code runs at the same time. Give the limit to a node with `Etl.limit`.
+/// The places are for the limit: two engines share them.
+[<Sealed>]
+type Limit(places: int) =
+    do
+        if places < 1 then
+            invalidArg "places" "A limit must have one place or more."
+
+    // Code that waits for a place uses no thread.
+    let gate = new SemaphoreSlim(places)
+
+    /// The largest number of nodes of this limit whose code runs at the same time.
+    member _.Places = places
+
+    member internal _.Gate = gate
 
 /// One step of a pipeline: a name, arguments and code. See `Node<'T>`.
 [<AbstractClass>]
-type Node internal (name: string, version: int, args: string, label: string, deps: Node[], isSource: bool, isStored: bool, ops: NodeOps) =
-    // The canonical text of the arguments has the id of each node in them. Thus the id changes when the name,
-    // the version or an argument of this node changes, or those of a node before it.
-    let id = Hash.ofText $"fetl-1|{name}|{version}|{args}"
+type Node internal (name: string, args: string, label: string, deps: Node[], isSource: bool, isStored: bool, limit: Limit option, ops: NodeOps) =
+    // The canonical text of the arguments has the id of each node in them. Thus the id changes when the name or
+    // an argument of this node changes, or those of a node before it. The "1" is the place of the version of the
+    // code in version 0.1.0: it stays, and the ids of that version stay the same.
+    let id = Hash.ofText $"fetl-1|{name}|1|{args}"
 
     member _.Name = name
-
-    /// The version of the code. Change it when a change of the code changes the output.
-    member _.Version = version
 
     /// The canonical text of the arguments.
     member _.Args = args
@@ -107,10 +155,11 @@ type Node internal (name: string, version: int, args: string, label: string, dep
     /// The short text of the arguments, for a file name.
     member _.Label = label
 
-    /// The nodes in the arguments. The code can get the value of these nodes only.
+    /// The nodes in the arguments. The engine makes them current before the code of the node, at the same time:
+    /// they are the first reads of the node, also when the code does not get their value.
     member _.Deps = deps
 
-    /// The hash of the name, the version and the arguments: what the node is, and the name of its output.
+    /// The hash of the name and the arguments: what the node is, and the name of its output.
     /// The data of a source is not a part of it.
     member _.Id = id
 
@@ -123,6 +172,9 @@ type Node internal (name: string, version: int, args: string, label: string, dep
     /// True for a node with a sink.
     member _.IsStored = isStored
 
+    /// The limit of the node, if it has one: see `Etl.limit`.
+    member internal _.Limit = limit
+
     member internal _.Ops = ops
 
     override _.ToString() = if label = "" then name else $"{name}({label})"
@@ -130,18 +182,20 @@ type Node internal (name: string, version: int, args: string, label: string, dep
     interface IHashable with
         member _.HashText = "node:" + id.Value
 
-/// A node whose value has the type 'T. Make one with `Etl.node`, `Etl.file`, `Etl.calc`, `Etl.source` or `Etl.param`.
+/// A node whose value has the type 'T. Make one with `Etl.node`, `Etl.file`, `Etl.files`, `Etl.calc`,
+/// `Etl.source` or `Etl.param`. Code can make a node while it runs: the node of an item of a list, the node of
+/// the next level of a recursion.
 [<Sealed>]
-type Node<'T> internal (name, version, args, label, deps, isSource, sink: Sink<'T> option, body: Etl<'T>) =
+type Node<'T> internal (name, args, label, deps, isSource, sink: Sink<'T> option, limit: Limit option, body: Etl<'T>) =
     inherit
         Node(
             name,
-            version,
             args,
             label,
             deps,
             isSource,
             sink.IsSome,
+            limit,
             { Stamp =
                 fun slot ->
                     match sink with
@@ -154,15 +208,26 @@ type Node<'T> internal (name, version, args, label, deps, isSource, sink: Sink<'
                         return box value
                     }
               Save =
-                fun slot inputs value ->
+                fun slot trace value ->
                     task {
-                        let! saved, content = sink.Value.Save slot inputs (unbox<'T> value)
+                        let! saved, content = sink.Value.Save slot trace (unbox<'T> value)
                         return box saved, content
                     }
+              Previous =
+                fun slot ->
+                    match sink with
+                    | None -> Task.FromResult None
+                    | Some sink ->
+                        task {
+                            let! previous = sink.Previous slot
+                            return previous |> Option.map (fun (value, content) -> box value, content)
+                        }
+              // The code is a value, thus it runs in the dynamic mode of EffectfulCode.
               Start = fun context -> deferDynamic context body.Code }
         )
 
-    member internal _.WithVersion(version: int) = Node<'T>(name, version, args, label, deps, isSource, sink, body)
+    member internal _.WithLimit(limit: Limit) =
+        Node<'T>(name, args, label, deps, isSource, sink, Some limit, body)
 
 /// The effects that the engine answers. Code makes them through `etl { }` and the functions of `Etl`.
 [<RequireQualifiedAccess>]
@@ -175,7 +240,8 @@ type Effect =
     | Await of Task<obj>
     /// The result of a task that the function starts with the cancellation token of the run.
     | Start of (CancellationToken -> Task<obj>)
-    /// The slot of the node that runs.
+    /// The slot of the node that runs. Code that asks for it writes its output itself, thus the engine does not
+    /// stop the code after this effect.
     | Slot
     /// The scratch folder of the node that runs: a new folder, which the engine removes after the node.
     | Scratch
@@ -183,6 +249,15 @@ type Effect =
     | Workspace
     /// The value of a parameter of the run. Only the node of the parameter can ask for it.
     | Param of name: string
+    /// The change of the value of a node since the last build of the node that runs: see `Etl.changes`. The
+    /// functions make the answer for a value that is the same, for all of the value now, and for the value of
+    /// the last build with the value now.
+    | Changes of Node * same: obj * whole: (obj -> obj) * delta: (obj -> obj -> obj)
+    /// The last output of the node that runs, as the result of `some`, or null: see `Etl.previous`.
+    | Previous of some: (obj -> obj)
+    /// The slot of the node that runs, with a function that tells the engine that the output changes now. For
+    /// code that gives the function to the value that writes the output.
+    | Place
 
 /// Conversions for `EtlBuilder`. They are public because the members of the builder are `inline`.
 module Boxed =
@@ -400,9 +475,12 @@ type FileSetWriter
         last: IReadOnlyDictionary<string, FileEntry>,
         scratch: string,
         workspace: string,
-        token: CancellationToken
+        token: CancellationToken,
+        before: unit -> Task
     ) =
     let entries = System.Collections.Concurrent.ConcurrentDictionary<string, FileEntry>()
+    // One time, before the first change of the output: `Register` can run on many threads.
+    let first = lazy (before ())
     let scratchRoot = scratch + string Path.DirectorySeparatorChar
 
     let checkPath (path: string) : string =
@@ -453,6 +531,7 @@ type FileSetWriter
                 | _ -> Task.FromResult false
 
             if not current then
+                do! first.Value
                 do! store.Import(key, file, file.StartsWith(scratchRoot, StringComparison.Ordinal))
 
             entries[path] <- entry
@@ -490,9 +569,82 @@ type FileSetWriter
             do! writer.Register(path, file)
         }
 
+    /// Before the manifest changes: the output can change with no new file, for example when a file is gone.
+    member internal _.Begin() : Task = first.Value
+
     /// The files that the code registered, in the sequence of their paths.
     member internal _.Entries: FileEntry[] =
         entries.Values |> Seq.toArray |> Array.sortWith (fun a b -> String.CompareOrdinal(a.Path, b.Path))
+
+/// The change of the value of a node since the last build of the node that reads it: see `Etl.changes`.
+type Change<'T, 'D> =
+    /// The value is the same as in the last build.
+    | Same
+    /// The difference between the value of the last build and the value now.
+    | Delta of 'D
+    /// All of the value now. No difference is known: the node that reads has no complete output, or the sink
+    /// of the value does not have the version of the last build.
+    | Whole of 'T
+
+/// The difference between two sets.
+type SetDelta<'T when 'T: comparison> =
+    {
+        /// The items that are only in the new set.
+        Added: Set<'T>
+        /// The items that are only in the old set.
+        Removed: Set<'T>
+    }
+
+/// The difference between two lists of items that have a key.
+type ItemsDelta<'T> =
+    {
+        /// The items whose key is only in the new list.
+        New: 'T[]
+        /// The items whose key is in the two lists, and that are different: the old item and the new item.
+        Changed: ('T * 'T)[]
+        /// The items whose key is only in the old list.
+        Gone: 'T[]
+    }
+
+/// The functions that make a difference from an old value and a new value, for `Etl.changes`. A different
+/// function with the same parameters does the same work for a different type.
+module Diff =
+    /// No difference: for a value that is new as a whole when it changes, for example a file. `Etl.changes` then
+    /// gives `Same` or `Whole`, from the two content hashes only.
+    let none (_: 'T) (_: 'T) : unit = ()
+
+    /// The difference between two sets.
+    let set (old: Set<'T>) (current: Set<'T>) : SetDelta<'T> =
+        { Added = current - old
+          Removed = old - current }
+
+    /// The difference between two arrays, as sets: the sequence of the items and an item that is there two times
+    /// make no difference.
+    let items (old: 'T[]) (current: 'T[]) : SetDelta<'T> = set (Set.ofArray old) (Set.ofArray current)
+
+    /// The difference between two arrays of items that have a key, for example the rows of a table. The results
+    /// are in the sequence of the arrays.
+    let byKey (key: 'T -> 'K) (old: 'T[]) (current: 'T[]) : ItemsDelta<'T> =
+        let before = Dictionary<'K, 'T>()
+
+        for item in old do
+            before[key item] <- item
+
+        let now = HashSet<'K>(Seq.map key current)
+
+        { New = current |> Array.filter (fun item -> not (before.ContainsKey(key item)))
+          Changed =
+            current
+            |> Array.choose (fun item ->
+                match before.TryGetValue(key item) with
+                | true, earlier when earlier <> item -> Some(earlier, item)
+                | _ -> None)
+          Gone = old |> Array.filter (fun item -> not (now.Contains(key item))) }
+
+    /// The difference between two sets of files, from their manifests: a file is different when its length or
+    /// the hash of its content is different. The store can have no file of the old set any more.
+    let files (old: FileSet) (current: FileSet) : ItemsDelta<FileEntry> =
+        byKey (fun (file: FileEntry) -> file.Path) old.Files current.Files
 
 /// The functions that make nodes.
 module Etl =
@@ -517,18 +669,27 @@ module Etl =
                     | _ -> ())
                 args
 
-        // The content hash of a source must not need the code of a stored node: a plan runs only sources.
+        // The content hash of a source must not need the code of a stored node: a plan runs the sources.
         if isSource && deps.Exists(fun dep -> not dep.IsSource) then
             invalidArg "args" $"The source '{name}' has a node in its arguments that is not a source."
 
-        Node<'T>(name, 1, text, Canonical.fileSafe (Canonical.label (box args)), deps.ToArray(), isSource, sink, body)
+        let label = Canonical.fileSafe (Canonical.label (box args))
+        Node<'T>(name, text, label, deps.ToArray(), isSource, sink, None, body)
 
-    /// A node that keeps its value in a sink. The engine runs `body` when the sink has no output for the node,
-    /// or when the content of a node in the arguments is different from the last time.
-    /// `args` is all that the output is made from: parameters, and the nodes that `body` gets values from.
+    /// A node that keeps its value in a sink. `args` is what the node is: its parameters, and the nodes that it
+    /// is always made from. `body` can get the value of each node, also of a node that it makes while it runs.
+    /// The engine keeps the trace of a build with the output: each node that the build read, with the hash of
+    /// the content that it got. In a later run, the engine runs `body` to its end only when a read of the trace
+    /// gets a different content, or when the sink has no output.
+    /// - When the trace has only the nodes in `args`, the engine does not start `body` for the check.
+    /// - If not, the engine runs `body` to its last read, and stops it there when each read got the same content.
+    ///   Thus the code before the last read must be small, and must use only the arguments and the values that
+    ///   it read. Put the work after the last read.
     let node (name: string) (args: 'A) (sink: Sink<'T>) (body: Etl<'T>) : Node<'T> = create name args false (Some sink) body
 
-    /// A node with no sink: the engine runs `body` in each run that needs its value. For small work between nodes.
+    /// A node with no sink: its value is in the memory of the run. The engine runs `body` one time in each run
+    /// that reads the node. Its content changes when the content of a node that it read changes. For small work
+    /// between nodes.
     let calc (name: string) (args: 'A) (body: Etl<'T>) : Node<'T> = create name args false None body
 
     /// A node for data that the pipeline does not make: a file, a table, a list of the objects of a bucket.
@@ -536,10 +697,24 @@ module Etl =
     /// for example a path with a size and a time. The hash of that value is the content hash of the source.
     let source (name: string) (args: 'A) (body: Etl<'T>) : Node<'T> = create name args true None body
 
-    /// The same node with a different version of its code. A node starts with version 1.
-    let version (version: int) (node: Node<'T>) : Node<'T> = node.WithVersion version
+    /// One node for each item of a list that is known only at run time. `make` gives the node of an item: put the
+    /// item in the arguments of that node. A new item then builds only its node. The value is the values of those
+    /// nodes, in the sequence of the items.
+    let forEach (name: string) (items: Node<'I[]>) (make: 'I -> Node<'T>) : Node<'T[]> =
+        calc name items (etl {
+            let! values = items
+            let! results = Array.map make values
+            return results
+        })
 
-    /// Makes an effect that the engine does not know. A handler of the engine answers it: `Engine.Handle`.
+    /// The same node with a second limit, for example for the nodes that open a large store. The node holds a
+    /// place of the limit while its code and its sink run, also while its code waits for a task. It gives the
+    /// place back while it waits for the value of a different node. The limit is not a part of the id. A node has
+    /// one limit: a second `Etl.limit` replaces the first.
+    let limit (limit: Limit) (node: Node<'T>) : Node<'T> = node.WithLimit limit
+
+    /// Makes an effect that the engine does not know. A handler of the engine answers it: `Engine.Handle`, or
+    /// `Engine.HandleRead` for an answer that the output is made from.
     /// Give the type of the answer: `let query (sql: string) : Etl<int64> = Etl.perform (Query sql)`.
     let perform (effect: 'E) : Etl<'R> = { Code = etl.Yield effect }
 
@@ -547,7 +722,8 @@ module Etl =
     /// accepts one. The token is the one that the engine got, and it is not cancelled when the engine got none.
     let cancellationToken: Etl<CancellationToken> = runToken
 
-    /// The slot of the node that runs: for code that writes its output itself.
+    /// The slot of the node that runs: for code that writes its output itself. Ask for it after the last read of
+    /// a node: the engine does not stop the code after it, also when each read got the same content.
     let slot: Etl<Slot> = perform Effect.Slot
 
     /// The scratch folder of the node that runs: a new, empty folder of this computer. The engine removes it
@@ -569,31 +745,63 @@ module Etl =
     /// A parameter of the run, as a source. Give its value with `Engine.Set`.
     let param<'T> (name: string) : Node<'T> = source name () (perform (Effect.Param name))
 
-    /// A node that writes its file itself, for example with DuckDB. `write` gets the file to write, and the value
-    /// of the node is that file. Write the file with `Blob.WriteFile` or `Blob.Write`.
-    let file (name: string) (args: 'A) (store: IStore) (ext: string) (write: Blob -> Etl<unit>) : Node<Blob> =
-        let blob (slot: Slot) = Blob(store, slot.Path ext)
+    /// The value of `node`, as its change since the last build of the node that runs. It is a read of `node`,
+    /// as `let! value = node` is.
+    /// - `Same`: the content hash is the hash that the last build got. The engine loads no value.
+    /// - `Delta`: the result of `differ` for the value of the last build and the value now. The sink of `node`
+    ///   must keep that version: `Sink.fileWithPrevious`, `Etl.files`.
+    /// - `Whole`: the value now, in each other case.
+    /// `differ` gets the old value and the new value: `Diff.set`, `Diff.byKey`, `Diff.files`, or `Diff.none`
+    /// for a value that is new as a whole.
+    let changes (differ: 'T -> 'T -> 'D) (node: Node<'T>) : Etl<Change<'T, 'D>> =
+        perform (
+            Effect.Changes(
+                node,
+                box (Same: Change<'T, 'D>),
+                (fun current -> box (Whole(unbox<'T> current): Change<'T, 'D>)),
+                (fun old current -> box (Delta(differ (unbox<'T> old) (unbox<'T> current)): Change<'T, 'D>))
+            )
+        )
 
+    /// The last output of the node that runs, or nothing when its sink has no complete output: for code that
+    /// makes the new output from the last one and the changes of its inputs. Ask for it before the code changes
+    /// the output.
+    let previous<'T> : Etl<'T option> = perform (Effect.Previous(fun value -> box (Some(unbox<'T> value))))
+
+    /// A node that writes its file itself, for example with DuckDB. `write` gets the file to write, and the value
+    /// of the node is that file. Write the file with `Blob.WriteFile` or `Blob.Write`, after the last read of a
+    /// node.
+    let file (name: string) (args: 'A) (store: IStore) (ext: string) (write: Blob -> Etl<unit>) : Node<Blob> =
         let sink =
             { Stamp = fun slot -> Stamp.read store (slot.Path ext)
               Save =
-                fun slot inputs (out: Blob) ->
+                fun slot trace (out: Blob) ->
                     task {
                         // An old file can be there: only the hash says that this run wrote the file.
                         match out.Content with
                         | None ->
                             return invalidOp $"The code of the node '{slot.Name}' did not write its file {out.Uri}."
                         | Some content ->
-                            do! Stamp.write store out.Key { Inputs = inputs; Content = content }
+                            do! Stamp.write store out.Key { Trace = trace; Content = content }
                             return out, content
                     }
-              Load = fun slot -> Task.FromResult(blob slot) }
+              Load = fun slot -> Task.FromResult(Blob(store, slot.Path ext))
+              Previous = Sink.noPrevious }
 
         node name args sink (etl {
-            let! slot = slot
-            let out = blob slot
-            // Before the code changes the file: see `Stamp.clear`.
-            do! Stamp.clear store out.Key
+            let! (slot: Slot, touch: unit -> unit) = perform Effect.Place
+            let key = slot.Path ext
+
+            // The first write tells the engine, and makes the old stamp not valid: see `Stamp.clear`.
+            let out =
+                Blob(
+                    store,
+                    key,
+                    fun () ->
+                        touch ()
+                        Stamp.clear store key :> Task
+                )
+
             do! write out
             return out
         })
@@ -603,16 +811,19 @@ module Etl =
     /// each file of the output. The value of the node is the set of the files.
     /// The content hash of the node is the hash of the manifest: the path, the length and the hash of each file.
     /// Thus the nodes after this node run again only when a file is new, different or gone.
+    /// The sink keeps the manifest before the current one: `Etl.changes Diff.files` gives the files that are
+    /// new, different or gone.
     let files (name: string) (args: 'A) (store: IStore) (write: FileSetWriter -> Etl<unit>) : Node<FileSet> =
         let manifest (slot: Slot) = slot.Path "files.json"
+        let previous (slot: Slot) = slot.Path "files.previous.json"
 
         let sink =
             { Stamp = fun slot -> Stamp.read store (manifest slot)
               Save =
-                fun slot inputs (set: FileSet) ->
+                fun slot trace (set: FileSet) ->
                     task {
                         let! content = store.Write(manifest slot, (fun stream -> Manifest.write stream set.Files))
-                        do! Stamp.write store (manifest slot) { Inputs = inputs; Content = content }
+                        do! Stamp.write store (manifest slot) { Trace = trace; Content = content }
                         return set, content
                     }
               Load =
@@ -620,10 +831,19 @@ module Etl =
                     task {
                         let! files = Manifest.read store (manifest slot)
                         return FileSet(store, slot.Key, files)
+                    }
+              Previous =
+                fun slot ->
+                    task {
+                        match! Stamp.read store (previous slot) with
+                        | None -> return None
+                        | Some stamp ->
+                            let! files = Manifest.read store (previous slot)
+                            return Some(FileSet(store, slot.Key, files), stamp.Content)
                     } }
 
         node name args sink (etl {
-            let! slot = slot
+            let! (slot: Slot, touch: unit -> unit) = perform Effect.Place
             let! token = cancellationToken
             let! scratch = scratch
             let! (workspace: string) = perform Effect.Workspace
@@ -631,11 +851,20 @@ module Etl =
             // stopped, the store can have a file that is not the file of the manifest.
             let! stamp = Stamp.read store (manifest slot)
             let! last = (if stamp.IsSome then Manifest.read store (manifest slot) else Task.FromResult [||])
-            // Before the code changes a file: see `Stamp.clear`.
-            do! Stamp.clear store (manifest slot)
             let known = last |> Array.map (fun file -> KeyValuePair(file.Path, file)) |> Dictionary
-            let out = FileSetWriter(store, slot.Key, known, scratch, workspace, token)
+
+            // Before the code changes a file: the engine knows it, the last manifest stays as the version before
+            // this one, and the stamp is not valid (see `Stamp.clear`).
+            let before () : Task =
+                task {
+                    touch ()
+                    do! Stamp.keep store (manifest slot) (previous slot)
+                    do! Stamp.clear store (manifest slot)
+                }
+
+            let out = FileSetWriter(store, slot.Key, known, scratch, workspace, token, before)
             do! write out
+            do! out.Begin()
             return FileSet(store, slot.Key, out.Entries)
         })
 
@@ -647,6 +876,18 @@ type FileStamp =
 
 /// The content of a file, as a hash.
 type FileContent = { Path: string; Content: Hash }
+
+/// The data of a folder that changes when a file in it is new, changed or gone.
+type FolderStamp =
+    {
+        Path: string
+        /// The number of the files.
+        Files: int
+        /// The sum of the sizes of the files.
+        Length: int64
+        /// The time of the newest change of a file, in UTC. It is `DateTime.MinValue` for a folder with no file.
+        Modified: DateTime
+    }
 
 /// Sources for the files of this computer. A source for S3 or for a table is `Etl.source` with different code.
 module Source =
@@ -661,9 +902,10 @@ module Source =
                 raise (FileNotFoundException("The file of a source does not exist.", path))
 
             return
-                { Path = path
-                  Length = info.Length
-                  Modified = info.LastWriteTimeUtc }
+                ({ Path = path
+                   Length = info.Length
+                   Modified = info.LastWriteTimeUtc }
+                : FileStamp)
         })
 
     /// A source whose value is different in each run. A node with it in its arguments runs in each run. The
@@ -683,5 +925,36 @@ module Source =
 
         Etl.source "file-content" path (etl {
             use stream = File.OpenRead path
-            return { Path = path; Content = Hash.ofStream stream }
+            return ({ Path = path; Content = Hash.ofStream stream }: FileContent)
+        })
+
+/// The sources that have an optional argument.
+// A function of a module cannot have an optional argument. F# finds `Source.folder` in this type, and
+// `Source.file` in the module `Source`.
+[<AbstractClass; Sealed>]
+type Source =
+    /// A folder, identified by the number of its files, the sum of their sizes and the time of the newest change.
+    /// The engine reads the list of the files, and not their content. `pattern` selects files by their name, for
+    /// example `*.csv`. The files in the folders of the folder are included.
+    static member folder(path: string, ?pattern: string) : Node<FolderStamp> =
+        let path = Path.GetFullPath path
+        let pattern = defaultArg pattern "*"
+
+        Etl.source "folder" (path, pattern) (etl {
+            let info = DirectoryInfo path
+
+            if not info.Exists then
+                raise (DirectoryNotFoundException $"The folder of a source does not exist: {path}")
+
+            let files = info.GetFiles(pattern, SearchOption.AllDirectories)
+
+            return
+                { Path = path
+                  Files = files.Length
+                  Length = files |> Array.sumBy (fun file -> file.Length)
+                  Modified =
+                    if files.Length = 0 then
+                        DateTime.MinValue
+                    else
+                        files |> Array.map (fun file -> file.LastWriteTimeUtc) |> Array.max }
         })

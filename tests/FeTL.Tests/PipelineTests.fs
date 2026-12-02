@@ -23,10 +23,12 @@ type Pipeline() =
     member p.Raw = Source.fileContent p.Input
     member _.Scale = Etl.param<float> "scale"
 
-    member p.Prices =
+    member p.Prices = p.PricesNamed "prices"
+
+    member p.PricesNamed(name: string) =
         let raw = p.Raw
 
-        Etl.node "prices" raw (Sink.file store floats) (etl {
+        Etl.node name raw (Sink.file store floats) (etl {
             let! file = raw
             counter.Ran "prices"
             return File.ReadAllLines file.Path |> Array.filter (fun line -> line.Trim() <> "") |> Array.map float
@@ -178,24 +180,24 @@ type PipelineTests() =
         Assert.AreEqual(2, p.Counter["scaled"])
 
     [<TestMethod>]
-    member _.ANewVersionBuildsTheNodeAndTheNodesAfterIt() =
+    member _.ANewNameBuildsTheNodeAndTheNodesAfterIt() =
         let p = Pipeline()
         p.WriteInput [ "1" ]
         let counter = Counter()
 
-        let total (version: int) =
-            let prices = p.Prices |> Etl.version version
+        let total (name: string) =
+            let prices = p.PricesNamed name
 
-            Etl.node "total" prices (Sink.file p.Store Codec.json) (etl {
+            Etl.node "total" prices (Sink.file p.Store json) (etl {
                 let! values = prices
                 counter.Ran "total"
                 return Array.sum values
             })
 
-        Assert.AreEqual(1.0, wait (Engine().Run(total 1)))
-        Assert.AreEqual(1.0, wait (Engine().Run(total 1)))
+        Assert.AreEqual(1.0, wait (Engine().Run(total "prices")))
+        Assert.AreEqual(1.0, wait (Engine().Run(total "prices")))
         Assert.AreEqual(1, counter["total"])
-        Assert.AreEqual(1.0, wait (Engine().Run(total 2)))
+        Assert.AreEqual(1.0, wait (Engine().Run(total "prices-v2")))
         Assert.AreEqual(2, p.Counter["prices"])
         Assert.AreEqual(2, counter["total"])
 
@@ -237,22 +239,106 @@ type PipelineTests() =
         )
 
     [<TestMethod>]
-    member _.ANodeThatIsNotInTheArgumentsIsAnError() =
+    member _.ANodeThatIsNotInTheArgumentsIsARead() =
+        let p = Pipeline()
+        p.WriteInput [ "1"; "2" ]
+        let prices = p.Prices
+        let counter = Counter()
+
+        let total =
+            Etl.node "total" () (Sink.file p.Store json) (etl {
+                let! values = prices
+                counter.Ran "total"
+                return Array.sum values
+            })
+
+        let run () =
+            let engine = Engine()
+            wait (engine.Run total), engine
+
+        Assert.AreEqual(3.0, fst (run ()))
+
+        // The trace of the build has the read: the code runs to that read, and stops there.
+        let second, engine = run ()
+        Assert.AreEqual(3.0, second)
+        Assert.AreEqual(1, counter["total"])
+        let step = engine.Steps |> List.find (fun step -> step.Node.Name = "total")
+        Assert.AreEqual(Reuse, step.Action)
+        Assert.AreEqual<string list>([ "prices" ], step.Reads |> List.map (fun node -> node.Name))
+
+        // New data in the node that the code read builds the node.
+        p.WriteInput [ "1"; "5" ]
+        Assert.AreEqual(6.0, fst (run ()))
+        Assert.AreEqual(2, counter["total"])
+
+    [<TestMethod>]
+    member _.AStampOfVersion010IsCurrent() =
+        let p = Pipeline()
+        p.WriteInput [ "1"; "2" ]
+        p.Run 2.0 |> ignore
+
+        // A stamp of version 0.1.0 has two lines: the hash of the inputs and the hash of the content.
+        for stamp in Directory.GetFiles(p.Store.Root, "*.stamp", SearchOption.AllDirectories) do
+            let lines = File.ReadAllLines stamp
+            Assert.IsTrue(lines.Length > 2, "A stamp has one line for each read.")
+            File.WriteAllLines(stamp, lines[0..1])
+
+        let values, engine = p.Run 2.0
+        CollectionAssert.AreEqual([| 2.0; 4.0 |], values)
+        Assert.AreEqual(1, p.Counter["prices"])
+        Assert.AreEqual(1, p.Counter["scaled"])
+        Assert.AreEqual(0, engine.Steps |> List.filter (fun step -> step.Action = Build) |> List.length)
+
+    [<TestMethod>]
+    member _.ALongChainOfNodesIsNotADeepRecursion() =
+        // Each node has the node before it in its arguments.
+        let mutable node = Etl.calc "zero" () (etl { return 0 })
+
+        for index in 1..30000 do
+            let before = node
+
+            node <-
+                Etl.calc "next" (index, before) (etl {
+                    let! value = before
+                    return value + 1
+                })
+
+        Assert.AreEqual(30000, wait (Engine().Run node))
+        Assert.AreEqual(30001, (wait (Engine().Plan node)).Length)
+        Assert.AreEqual(30001, (Graph.nodes [ node ]).Length)
+
+    [<TestMethod>]
+    member _.ASourceCanOnlyReadSources() =
         let p = Pipeline()
         p.WriteInput [ "1" ]
         let prices = p.Prices
 
-        let hidden =
-            Etl.node "hidden" () (Sink.file p.Store floats) (etl {
+        let listing =
+            Etl.source "listing" () (etl {
                 let! values = prices
-                return values
+                return values.Length
             })
 
-        let failure = failureOf (fun () -> Engine().Run hidden)
-        Assert.IsInstanceOfType<NodeFailedException> failure |> ignore
-        Assert.AreEqual("hidden", (failure :?> NodeFailedException).Node.Name)
-        Assert.IsInstanceOfType<InvalidOperationException> failure.InnerException |> ignore
-        StringAssert.Contains(failure.Message, "not in its arguments")
+        let failure = failureOf (fun () -> Engine().Run listing)
+        Assert.AreEqual("listing", (failure :?> NodeFailedException).Node.Name)
+        StringAssert.Contains(failure.Message, "not a source")
+        Assert.AreEqual(0, p.Counter["prices"])
+
+    [<TestMethod>]
+    member _.AFailureOfANodeInTheArgumentsStopsANodeWithASinkBeforeItsCode() =
+        let store = LocalStore(tempFolder ())
+        let counter = Counter()
+        let broken: Node<int> = Etl.calc "broken" () (etl { return failwith "no data" })
+
+        let after =
+            Etl.node "after" broken (Sink.file store json) (etl {
+                counter.Ran "after"
+                return 1
+            })
+
+        let failure = failureOf (fun () -> Engine().Run after)
+        Assert.AreEqual("broken", (failure :?> NodeFailedException).Node.Name)
+        Assert.AreEqual(0, counter["after"])
 
     [<TestMethod>]
     member _.AParameterWithNoValueIsAnError() =
@@ -305,7 +391,7 @@ type PipelineTests() =
         use together = new Barrier(2)
 
         let waits (name: string) =
-            Etl.node name () (Sink.file store Codec.json) (etl { return together.SignalAndWait(TimeSpan.FromSeconds 20.0) })
+            Etl.node name () (Sink.file store json) (etl { return together.SignalAndWait(TimeSpan.FromSeconds 20.0) })
 
         let parts = [| waits "left"; waits "right" |]
 
@@ -325,7 +411,7 @@ type PipelineTests() =
         let most = ref 0
 
         let work (index: int) =
-            Etl.node "work" index (Sink.file store Codec.json) (etl {
+            Etl.node "work" index (Sink.file store json) (etl {
                 let now = Interlocked.Increment running
                 lock most (fun () -> most.Value <- max most.Value now)
                 Thread.Sleep 20
@@ -343,6 +429,168 @@ type PipelineTests() =
 
         Assert.AreEqual(66, wait (Engine(maxParallel = 2).Run all))
         Assert.IsTrue(most.Value <= 2, $"{most.Value} nodes ran at the same time.")
+
+    [<TestMethod>]
+    member _.SecondsIsTheTimeOfTheCodeAndWaitedIsTheTimeOfTheWait() =
+        let store = LocalStore(tempFolder ())
+
+        let sleeps (name: string) =
+            Etl.node name () (Sink.file store json) (etl {
+                Thread.Sleep 300
+                return name
+            })
+
+        let parts = [| sleeps "first"; sleeps "second" |]
+        let both =
+            Etl.calc "both" parts (etl {
+                let! values = parts
+                return values
+            })
+        let engine = Engine(maxParallel = 1)
+        wait (engine.Run both) |> ignore
+        let built = engine.Steps |> List.filter (fun step -> step.Action = Build)
+
+        // With one place, the second node waits for the first node. That wait is not in `Seconds`.
+        Assert.AreEqual(2, built.Length)
+
+        for step in built do
+            Assert.IsTrue(step.Seconds >= 0.25 && step.Seconds < 0.6, $"{step.Node.Name}: {step.Seconds} s")
+
+        let most = built |> List.map (fun step -> step.Waited) |> List.max
+        Assert.IsTrue(most >= 0.2, $"The largest wait is {most} s.")
+
+    [<TestMethod>]
+    member _.ALimitLimitsItsNodes() =
+        let store = LocalStore(tempFolder ())
+        let heavy = Limit 2
+        let running = ref 0
+        let most = ref 0
+
+        let work (index: int) =
+            Etl.node "heavy" index (Sink.file store json) (etl {
+                let now = Interlocked.Increment running
+                lock most (fun () -> most.Value <- max most.Value now)
+                // A node that waits for a task holds its place.
+                do! Task.Delay 100
+                Interlocked.Decrement running |> ignore
+                return index
+            })
+            |> Etl.limit heavy
+
+        let parts = Array.init 8 work
+        let all =
+            Etl.calc "all" parts (etl {
+                let! values = parts
+                return values
+            })
+
+        Assert.AreEqual(28, wait (Engine(maxParallel = 8).Run all) |> Array.sum)
+        Assert.AreEqual(2, most.Value)
+        // The limit is not a part of the id.
+        Assert.AreEqual((Etl.calc "n" 1 (etl { return 0 })).Id, (Etl.calc "n" 1 (etl { return 0 }) |> Etl.limit heavy).Id)
+
+    [<TestMethod>]
+    member _.ANodeGivesItsPlaceBackWhileItWaitsForADifferentNode() =
+        let store = LocalStore(tempFolder ())
+        let one = Limit 1
+        let inner = Etl.calc "inner" () (etl { return 2 }) |> Etl.limit one
+
+        let outer =
+            Etl.node "outer" inner (Sink.file store json) (etl {
+                let! value = inner
+                return value * 3
+            })
+            |> Etl.limit one
+
+        // If `outer` kept its place, `inner` would not get one, and the run would not end.
+        let run = Engine().Run outer
+        Assert.IsTrue(run.Wait(TimeSpan.FromSeconds 10.0), "The run did not end.")
+        Assert.AreEqual(6, run.Result)
+
+    [<TestMethod>]
+    member _.AForcedNodeBuildsWithACurrentStamp() =
+        let p = Pipeline()
+        p.WriteInput [ "1" ]
+        p.Run 2.0 |> ignore
+
+        let engine = Engine()
+        engine.Set(p.Scale, 2.0)
+        engine.Force p.Prices
+        CollectionAssert.AreEqual([| 2.0 |], wait (engine.Run p.Scaled))
+
+        // The forced build gives the same content, thus `scaled` does not run.
+        Assert.AreEqual(2, p.Counter["prices"])
+        Assert.AreEqual(1, p.Counter["scaled"])
+
+        Assert.AreEqual<(string * Action) list>(
+            [ "file-content", Probe; "prices", Build; "scale", Probe; "scaled", Reuse ],
+            actions engine.Steps |> List.sortBy fst
+        )
+
+    [<TestMethod>]
+    member _.APlanShowsAForcedNodeAsBuild() =
+        let p = Pipeline()
+        p.WriteInput [ "1" ]
+        p.Run 2.0 |> ignore
+
+        let engine = Engine()
+        engine.Set(p.Scale, 2.0)
+        engine.Force p.Prices
+
+        Assert.AreEqual<(string * Action) list>(
+            [ "file-content", Probe; "prices", Build; "scale", Probe; "scaled", Unknown ],
+            actions (wait (engine.Plan p.Scaled))
+        )
+
+    [<TestMethod>]
+    member _.AFolderSourceChangesForANewFileAndForAChangedFile() =
+        let folder = tempFolder ()
+        let store = LocalStore(tempFolder ())
+        let counter = Counter()
+        let write (name: string) (text: string) = File.WriteAllText(Path.Combine(folder, name), text)
+        write "a.csv" "1"
+        let csv = Source.folder (folder, "*.csv")
+
+        let count =
+            Etl.node "count" csv (Sink.file store json) (etl {
+                let! stamp = csv
+                counter.Ran "count"
+                return stamp.Files, stamp.Length
+            })
+
+        let run () = wait (Engine().Run count)
+
+        Assert.AreEqual((1, 1L), run ())
+        Assert.AreEqual((1, 1L), run ())
+        Assert.AreEqual(1, counter["count"])
+
+        // A new file, and a file that the pattern does not select.
+        write "b.csv" "22"
+        write "c.txt" "333"
+        Assert.AreEqual((2, 3L), run ())
+        Assert.AreEqual(2, counter["count"])
+
+        // A changed file.
+        write "a.csv" "4444"
+        File.SetLastWriteTimeUtc(Path.Combine(folder, "a.csv"), DateTime.UtcNow.AddMinutes 1.0)
+        Assert.AreEqual((2, 6L), run ())
+        Assert.AreEqual(3, counter["count"])
+
+        // With no pattern, the source has each file.
+        Assert.AreEqual(3, (wait (Engine().Run(Source.folder folder))).Files)
+
+    [<TestMethod>]
+    member _.ForceNeedsASinkAndANodeThatTheRunDidNotRead() =
+        let p = Pipeline()
+        p.WriteInput [ "1" ]
+        let engine = Engine()
+        engine.Set(p.Scale, 2.0)
+
+        Assert.ThrowsExactly<ArgumentException>(fun () -> engine.Force(Etl.calc "c" () (etl { return 0 })))
+        |> ignore
+
+        wait (engine.Run p.Scaled) |> ignore
+        Assert.ThrowsExactly<InvalidOperationException>(fun () -> engine.Force p.Prices) |> ignore
 
     [<TestMethod>]
     member _.AFailureNamesItsNodeAndKeepsNoOutput() =

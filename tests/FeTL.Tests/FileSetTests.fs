@@ -24,7 +24,10 @@ type Bench() =
     member _.DataFiles =
         if Directory.Exists local.Root then
             Directory.GetFiles(local.Root, "*", SearchOption.AllDirectories)
-            |> Array.filter (fun path -> not (path.EndsWith ".stamp") && not (path.EndsWith ".files.json"))
+            |> Array.filter (fun path ->
+                not (path.EndsWith ".stamp")
+                && not (path.EndsWith ".files.json")
+                && not (path.EndsWith ".files.previous.json"))
             |> Array.map (fun path -> Path.GetRelativePath(local.Root, path))
             |> Array.sort
         else
@@ -174,7 +177,7 @@ type FileSetTests() =
                 })
 
         let index =
-            Etl.node "index" mirror (Sink.file bench.Store Codec.json) (etl {
+            Etl.node "index" mirror (Sink.file bench.Store json) (etl {
                 let! set = mirror
                 counter.Ran "index"
                 return [ for file in set.Files -> file.Path + "=" + File.ReadAllText(set.Blob(file.Path).Uri) ] |> String.concat ","

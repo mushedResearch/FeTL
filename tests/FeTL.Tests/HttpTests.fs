@@ -364,7 +364,7 @@ type HttpTests() =
         let always = quick.Fetch("always", server.Url "/bare", Source.eachRun, store, "txt", get)
 
         let length =
-            Etl.node "length" always (Sink.file store Codec.json) (etl {
+            Etl.node "length" always (Sink.file store json) (etl {
                 let! blob = always
                 counter.Ran "length"
                 return (readText blob).Length

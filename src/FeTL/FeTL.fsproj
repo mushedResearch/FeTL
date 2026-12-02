@@ -7,7 +7,7 @@
   <!-- NuGet package. The release workflow sets Version from the tag (v1.2.3 gives 1.2.3). -->
   <PropertyGroup>
     <PackageId>FeTL</PackageId>
-    <VersionPrefix>0.1.0</VersionPrefix>
+    <VersionPrefix>0.2.0</VersionPrefix>
     <Authors>mushed Research</Authors>
     <Company>mushed Research</Company>
     <Copyright>Copyright (c) 2026 mushedResearch</Copyright>

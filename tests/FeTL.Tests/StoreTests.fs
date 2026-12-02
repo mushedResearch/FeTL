@@ -175,3 +175,17 @@ type StoreTests() =
         Assert.AreEqual(0, store.Reads)
         Assert.AreEqual("hello", wait (again.Run greeting))
         Assert.AreEqual(1, store.Reads)
+
+    [<TestMethod>]
+    member _.TheJsonCodecWritesNaN() =
+        let store = LocalStore(tempFolder ())
+        let values = [| 1.5; nan; infinity; -infinity |]
+        let node = Etl.node "values" () (Sink.file store json) (etl { return values })
+        wait (Engine().Ensure node)
+        let text = File.ReadAllText(Path.Combine(store.Root, node.Slot.Path "json"))
+        Assert.AreEqual("""[1.5,"NaN","Infinity","-Infinity"]""", text)
+        let loaded = wait (Engine().Run node)
+        Assert.AreEqual(1.5, loaded[0])
+        Assert.IsTrue(Double.IsNaN loaded[1])
+        Assert.AreEqual(infinity, loaded[2])
+        Assert.AreEqual(-infinity, loaded[3])

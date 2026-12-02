@@ -146,7 +146,7 @@ type AsyncTests() =
 
         // The task has no token: the engine stops the wait.
         let slow =
-            Etl.node "slow" () (Sink.file store Codec.json) (etl {
+            Etl.node "slow" () (Sink.file store json) (etl {
                 try
                     started.SetResult()
                     do! Task.Delay(TimeSpan.FromMinutes 10.0)
@@ -156,7 +156,7 @@ type AsyncTests() =
             })
 
         let after =
-            Etl.node "after" slow (Sink.file store Codec.json) (etl {
+            Etl.node "after" slow (Sink.file store json) (etl {
                 let! value = slow
                 counter.Ran "after"
                 return value + 1

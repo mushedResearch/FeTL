@@ -640,8 +640,8 @@ let wide = Engine(maxParallel = 16)                   // the light nodes run 16 
 - The places are for the limit: two engines share them, as for an `HttpPolicy`.
 
 `Step.Seconds` is the time of the code of a node, of the tasks that its code waits for, and of its sink.
-`Step.Waited` is the time that the node waited: for a place of `maxParallel`, for a place of its limit, or for the
-value of a different node. The log of a build has the two times.
+`Step.Waited` is the time that the node waited: for a thread, for a place of `maxParallel`, for a place of its
+limit, or for the value of a different node. The log of a build has the two times.
 
 ### Cancellation
 
@@ -751,7 +751,7 @@ The members of `Engine`:
 | `Action` | `Action` | What the run does for the node |
 | `Content` | `Hash option` | The content hash of the output. In a plan, a node that builds has none |
 | `Seconds` | `float` | The time of the code, of the tasks that it waits for, and of the sink. 0 in a plan |
-| `Waited` | `float` | The time of the waits for a place, for a limit, or for the value of a different node |
+| `Waited` | `float` | The time of the waits for a thread, for a place, for a limit, or for the value of a different node |
 | `Reads` | `Node list` | The nodes that the code read outside its arguments, in the sequence of the reads |
 | `Ran` | `Ran` | What the code did: `NotStarted`, `Stopped` or `ToEnd` |
 | `Why` | `string` | Why the node builds, or why a plan does not know its action. Empty for each other action |

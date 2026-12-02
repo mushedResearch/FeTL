@@ -45,7 +45,8 @@ type Step =
         /// The time of the code of the node, of the tasks that the code waits for, and of the sink. It is 0 in a
         /// plan.
         Seconds: float
-        /// The time that the node waited: for a free place, for a limit, or for the value of a different node.
+        /// The time that the node waited: for a thread, for a free place, for a limit, or for the value of a
+        /// different node.
         Waited: float
         /// The nodes that the code read and that are not in the arguments, in the sequence of the reads. It is
         /// empty when the code did not run.
@@ -1001,7 +1002,7 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
     and read (cell: Cell) (dep: Node) : Etl<Outcome> =
         etl {
             checkRead cell dep
-            let! outcome = Run.call (outputOf cell cell.Plan dep)
+            let! outcome = Run.call (outputOf cell cell.Plan (Stopwatch.GetTimestamp()) dep)
 
             if not (isNull outcome.Failure) then
                 raise outcome.Failure
@@ -1020,17 +1021,19 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
                 let outcomes = Array.zeroCreate<Outcome> deps.Length
 
                 for i in 0 .. deps.Length - 1 do
-                    let! outcome = Run.call (outputOf parent plan deps[i])
+                    let! outcome = Run.call (outputOf parent plan (Stopwatch.GetTimestamp()) deps[i])
                     outcomes[i] <- outcome
 
                 return outcomes
             else
-                return! Run.fork (deps |> Array.map (outputOf parent plan))
+                // Each node is asked for now. Its strand starts when the pool has a thread for it.
+                let asked = Stopwatch.GetTimestamp()
+                return! Run.fork (deps |> Array.map (outputOf parent plan asked))
         }
 
-    /// Makes a node current, and gives its outcome. `parent` is the cell that needs the node. The first caller
-    /// evaluates the node, and each other caller waits for it.
-    and outputOf (parent: Cell) (plan: PlanRun) (node: Node) : Etl<Outcome> =
+    /// Makes a node current, and gives its outcome. `parent` is the cell that needs the node, and `asked` is the
+    /// time when it asked for the node. The first caller evaluates the node, and each other caller waits for it.
+    and outputOf (parent: Cell) (plan: PlanRun) (asked: int64) (node: Node) : Etl<Outcome> =
         etl {
             // A source is the same in a plan and in a run: its code runs one time.
             let dry = not (isNull plan) && not node.IsSource
@@ -1039,6 +1042,10 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
 
             if cell.Claim() then
                 cell.Parent <- parent
+                // The time from the request to this start is a wait: the strand of a node that runs at the same
+                // time as other nodes waits for a thread of the pool. With few threads, a node waits there, and
+                // not for a place of `maxParallel`.
+                cell.Waited <- Stopwatch.GetTimestamp() - asked
                 let! outcome = evaluate cell
                 cell.Done.SetResult outcome
 
@@ -1292,7 +1299,7 @@ type Engine(?maxParallel: int, ?log: IStore, ?cancellationToken: CancellationTok
     // Not in a `task { }`: the compiler would make the two one state machine.
     let rootOf (plan: PlanRun) (node: Node) (load: bool) : Etl<obj> =
         etl {
-            let! outcome = outputOf null plan node
+            let! outcome = outputOf null plan (Stopwatch.GetTimestamp()) node
 
             if not (isNull outcome.Failure) then
                 raise outcome.Failure

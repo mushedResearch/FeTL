@@ -382,3 +382,215 @@ type DynamicTests() =
         StringAssert.Contains(chart, "length<br/>a<br/>(build)")
         // With no steps, the graph has the node and its arguments only.
         Assert.IsFalse((Graph.mermaid [ p.Lengths ] []).Contains "length<br/>a")
+
+    [<TestMethod>]
+    member _.CatchingOperationCanceledOrAllDoesNotSwallowReuseCutoff() =
+        let store = LocalStore(tempFolder ())
+        let counter = Counter()
+        let key = Etl.param<string> "key"
+
+        let leaf =
+            Etl.node "leaf" "a" (Sink.file store json) (etl { return 42 })
+
+        let guarded =
+            Etl.node "guarded" key (Sink.file store json) (etl {
+                let! _ = key
+
+                try
+                    let! v = leaf
+                    counter.Ran "after-read"
+                    return v + 1
+                with
+                | :? OperationCanceledException ->
+                    counter.Ran "caught-cancel"
+                    return -1
+                | _ ->
+                    counter.Ran "caught-other"
+                    return -2
+            })
+
+        let run () =
+            let engine = Engine()
+            engine.Set(key, "k")
+            let value = wait (engine.Run guarded)
+            value, (engine.Steps |> List.find (fun s -> s.Node.Name = "guarded")).Action
+
+        Assert.AreEqual((43, Build), run ())
+        Assert.AreEqual((43, Reuse), run ())
+        Assert.AreEqual(1, counter["after-read"])
+        Assert.AreEqual(0, counter["caught-cancel"])
+        Assert.AreEqual(0, counter["caught-other"])
+
+    [<TestMethod>]
+    member _.CaughtDynamicReadFailureIsRecordedAndInvalidatesOnRecovery() =
+        let store = LocalStore(tempFolder ())
+        let counter = Counter()
+        let mode = ref "fail-1"
+
+        let flaky =
+            Etl.calc "flaky" () (etl {
+                match mode.Value with
+                | "fail-1" -> return failwith "first failure"
+                | "fail-2" -> return failwith "second failure"
+                | _ -> return 100
+            })
+
+        let consumer =
+            Etl.node "consumer" () (Sink.file store json) (etl {
+                try
+                    let! v = flaky
+                    counter.Ran "ok"
+                    return v
+                with _ ->
+                    counter.Ran "fallback"
+                    return -1
+            })
+
+        let run () =
+            let engine = Engine()
+            let value = wait (engine.Run consumer)
+            value, (engine.Steps |> List.find (fun s -> s.Node.Name = "consumer")).Action
+
+        // First run: flaky fails -> caught -> fallback saved with failure in trace.
+        Assert.AreEqual((-1, Build), run ())
+        Assert.AreEqual(1, counter["fallback"])
+
+        // Same failure again -> trace matches -> Reuse without re-running fallback.
+        Assert.AreEqual((-1, Reuse), run ())
+        Assert.AreEqual(1, counter["fallback"])
+
+        // Different failure message -> trace diverges -> rebuilds.
+        mode.Value <- "fail-2"
+        Assert.AreEqual((-1, Build), run ())
+        Assert.AreEqual(2, counter["fallback"])
+
+        // Dependency recovers -> trace diverges -> rebuilds with real value.
+        mode.Value <- "ok"
+        Assert.AreEqual((100, Build), run ())
+        Assert.AreEqual(1, counter["ok"])
+
+        // Stable recovery -> Reuse.
+        Assert.AreEqual((100, Reuse), run ())
+        Assert.AreEqual(1, counter["ok"])
+
+    [<TestMethod>]
+    member _.ConcurrentCycleDetectionDoesNotDeadlock() =
+        let mutable aRef: Node<int> option = None
+        let mutable bRef: Node<int> option = None
+        let arrived = ref 0
+        let bothStarted = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let waitBoth () =
+            if System.Threading.Interlocked.Increment arrived = 2 then
+                bothStarted.TrySetResult() |> ignore
+
+            bothStarted.Task
+
+        let a =
+            Etl.calc "cycle-a" () (etl {
+                do! waitBoth ()
+                return! bRef.Value
+            })
+
+        let b =
+            Etl.calc "cycle-b" () (etl {
+                do! waitBoth ()
+                return! aRef.Value
+            })
+
+        aRef <- Some a
+        bRef <- Some b
+
+        let root = Etl.calc "cycle-root" () (etl { return! [| a; b |] })
+        let runTask = Engine(maxParallel = 4).Run root
+        let completed = Task.WhenAny(runTask, Task.Delay(TimeSpan.FromSeconds 10.0)).GetAwaiter().GetResult()
+        Assert.AreSame(runTask :> Task, completed, "Concurrent cycle deadlocked.")
+        let failure = failureOf (fun () -> runTask)
+        StringAssert.Contains(failure.Message, "would not end")
+
+    [<TestMethod>]
+    member _.PlanDoesNotExecuteAsyncAwaitScratchWorkspaceOrUntrackedHandlers() =
+        let store = LocalStore(tempFolder ())
+        let workDir = tempFolder ()
+        let sideEffects = Counter()
+        let gate = Etl.param<int> "gate"
+        let probe = Etl.param<int> "probe"
+
+        let effect =
+            { new obj() with
+                override _.ToString() = "ping"
+              interface IEffect<int> }
+
+        let replayingBeforeSecondRead (name: string) (sideEffect: Etl<unit>) =
+            Etl.node name () (Sink.file store json) (etl {
+                let! _ = gate
+                do! sideEffect
+                let! p = probe
+                return p
+            })
+
+        let rAsync =
+            replayingBeforeSecondRead "r-async" (etl {
+                do! async { sideEffects.Ran "r-async" }
+            })
+
+        let rDelay =
+            replayingBeforeSecondRead "r-delay" (etl {
+                let! _ = gate
+                do! Task.Delay 1
+            })
+
+        let rScratch =
+            replayingBeforeSecondRead "r-scratch" (etl {
+                let! _ = Etl.scratch
+                sideEffects.Ran "r-scratch"
+            })
+
+        let rWorkspace =
+            replayingBeforeSecondRead "r-workspace" (etl {
+                let! _ = Etl.workspace
+                sideEffects.Ran "r-workspace"
+            })
+
+        let rHandle =
+            replayingBeforeSecondRead "r-handle" (etl {
+                let! _ = Etl.perform effect
+                return ()
+            })
+
+        // Build all nodes once so their stamps exist and replay reaches the side effect before `probe`.
+        let build = Engine(workFolder = workDir)
+        build.Set(gate, 1)
+        build.Set(probe, 2)
+
+        build.Handle<IEffect<int>, int>(fun _ ->
+            sideEffects.Ran "r-handle"
+            Task.FromResult 1)
+
+        wait (build.Ensure rAsync)
+        wait (build.Ensure rDelay)
+        wait (build.Ensure rScratch)
+        wait (build.Ensure rWorkspace)
+        wait (build.Ensure rHandle)
+
+        // Remove scratch root to verify Plan does not recreate it.
+        let scratchRoot = Path.Combine(workDir, "scratch")
+        if Directory.Exists scratchRoot then Directory.Delete(scratchRoot, true)
+
+        let plan = Engine(workFolder = workDir)
+        plan.Set(gate, 1)
+        plan.Set(probe, 2)
+
+        plan.Handle<IEffect<int>, int>(fun _ ->
+            sideEffects.Ran "r-handle"
+            Task.FromResult 1)
+
+        for target in [ rAsync :> Node; rDelay :> Node; rScratch :> Node; rWorkspace :> Node; rHandle :> Node ] do
+            let steps = wait (plan.Plan target)
+            Assert.AreEqual(Unknown, (List.last steps).Action)
+
+        Assert.AreEqual(1, sideEffects["r-async"])
+        Assert.AreEqual(1, sideEffects["r-scratch"])
+        Assert.AreEqual(1, sideEffects["r-workspace"])
+        Assert.AreEqual(1, sideEffects["r-handle"])
+        Assert.IsFalse(Directory.Exists scratchRoot)

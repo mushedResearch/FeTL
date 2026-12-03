@@ -4,8 +4,11 @@ open System
 open System.Collections
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.Collections.Immutable
+open System.Collections.ObjectModel
 open System.Globalization
 open System.IO
+open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
 open Microsoft.FSharp.Reflection
@@ -32,18 +35,34 @@ type IHashable =
 // record (an anonymous record has a name that the compiler makes), no `GetHashCode`, and no text of the culture.
 module internal Canonical =
     type Shape =
-        | Record of names: string[] * read: (obj -> obj[])
-        | Union of read: (obj -> string * obj[])
+        | Record of names: string[] * sorted: (string * int)[] * read: (obj -> obj[])
+        | Union of tag: (obj -> int) * cases: (string * (obj -> obj[]))[]
         | Tuple of read: (obj -> obj[])
         | Pair of key: (obj -> obj) * value: (obj -> obj)
-        | Unordered
         | Sequence
+        | Unordered
         | Opaque
 
     let private shapes = ConcurrentDictionary<Type, Shape>()
 
-    let private unordered =
-        [ typedefof<Dictionary<_, _>>; typedefof<HashSet<_>>; typedefof<ConcurrentDictionary<_, _>> ]
+    let private orderedCollections =
+        HashSet<Type>(
+            [ typedefof<list<_>>
+              typedefof<Map<_, _>>
+              typedefof<Set<_>>
+              typedefof<ResizeArray<_>>
+              typedefof<Queue<_>>
+              typedefof<Stack<_>>
+              typedefof<LinkedList<_>>
+              typedefof<ReadOnlyCollection<_>>
+              typedefof<SortedDictionary<_, _>>
+              typedefof<SortedSet<_>>
+              typedefof<SortedList<_, _>>
+              typedefof<ImmutableList<_>>
+              typedefof<ImmutableArray<_>>
+              typedefof<ImmutableSortedSet<_>>
+              typedefof<ImmutableSortedDictionary<_, _>> ]
+        )
 
     let private shapeOfType (t: Type) : Shape =
         let definition = if t.IsGenericType then t.GetGenericTypeDefinition() else null
@@ -54,18 +73,25 @@ module internal Canonical =
             let key = t.GetProperty "Key"
             let value = t.GetProperty "Value"
             Pair(key.GetValue, value.GetValue)
-        elif not (isNull definition) && List.contains definition unordered then
-            Unordered
-        elif typeof<IEnumerable>.IsAssignableFrom t then
+        elif t.IsArray || (not (isNull definition) && orderedCollections.Contains definition) then
             // Before the test for a union: an F# list is a union, and a long list must not be a deep recursion.
             Sequence
+        elif typeof<IEnumerable>.IsAssignableFrom t then
+            Unordered
         elif FSharpType.IsRecord(t, true) then
-            let names = FSharpType.GetRecordFields(t, true) |> Array.map (fun field -> field.Name)
-            Record(names, FSharpValue.PreComputeRecordReader(t, true))
+            let names = FSharpType.GetRecordFields(t, true) |> Array.map _.Name
+            let sorted = names |> Array.mapi (fun i name -> name, i) |> Array.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(a, b))
+            Record(names, sorted, FSharpValue.PreComputeRecordReader(t, true))
         elif FSharpType.IsUnion(t, true) then
-            Union(fun x ->
-                let case, fields = FSharpValue.GetUnionFields(x, t, true)
-                case.Name, fields)
+            let tag = FSharpValue.PreComputeUnionTagReader(t, true)
+            let infos = FSharpType.GetUnionCases(t, true)
+            let size = (infos |> Array.map _.Tag |> Array.max) + 1
+            let cases = Array.zeroCreate<string * (obj -> obj[])> size
+
+            for info in infos do
+                cases[info.Tag] <- info.Name, FSharpValue.PreComputeUnionReader(info, true)
+
+            Union(tag, cases)
         else
             Opaque
 
@@ -99,9 +125,35 @@ module internal Canonical =
         | :? Enum as v -> struct ("enum", v.ToString "D")
         | _ -> struct (null, null)
 
-    let private digest (bytes: byte[]) : string = Convert.ToHexStringLower(SHA256.HashData bytes)
+    let inline private digestSpan (span: ReadOnlySpan<'T>) : string =
+        Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes span))
 
-    let rec write (text: StringBuilder) (visit: obj -> unit) (x: obj) : unit =
+    let private digestArray (source: Array) : string =
+        match source with
+        | :? (byte[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (sbyte[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (bool[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (char[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (int16[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (uint16[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (int[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (uint32[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (int64[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (uint64[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (float32[]) as a -> digestSpan (ReadOnlySpan a)
+        | :? (float[]) as a -> digestSpan (ReadOnlySpan a)
+        | _ ->
+            let bytes = Array.zeroCreate<byte> (Buffer.ByteLength source)
+            Buffer.BlockCopy(source, 0, bytes, 0, bytes.Length)
+            Convert.ToHexStringLower(SHA256.HashData bytes)
+
+    [<Literal>]
+    let private MaxDepth = 256
+
+    let rec write (depth: int) (text: StringBuilder) (visit: obj -> unit) (x: obj) : unit =
+        if depth > MaxDepth then
+            invalidArg "value" $"FeTL cannot hash a value nested deeper than {MaxDepth} levels (possible cycle)."
+
         match x with
         | null -> text.Append '~' |> ignore // also `None` and `()`
         | :? IHashable as hashable ->
@@ -119,48 +171,60 @@ module internal Canonical =
                 if t.IsArray && t.GetElementType().IsPrimitive then
                     // An array of numbers can be large: its text is the hash of its bytes.
                     let source = x :?> Array
-                    let bytes = Array.zeroCreate<byte> (Buffer.ByteLength source)
-                    Buffer.BlockCopy(source, 0, bytes, 0, bytes.Length)
-                    text.Append("raw:").Append(t.GetElementType().Name).Append(':').Append(digest bytes).Append(';')
-                    |> ignore
+                    let rank = source.Rank
+                    text.Append("raw:").Append(t.GetElementType().Name) |> ignore
+
+                    if rank > 1 then
+                        text.Append '[' |> ignore
+
+                        for dim in 0 .. rank - 1 do
+                            if dim > 0 then text.Append ',' |> ignore
+                            text.Append(source.GetLength dim) |> ignore
+
+                        text.Append ']' |> ignore
+
+                    text.Append(':').Append(digestArray source).Append(';') |> ignore
                 else
+                    let next = depth + 1
+
                     match shapeOf t with
-                    | Tuple read -> group text visit '(' ')' (read x)
-                    | Pair(key, value) -> group text visit '(' ')' [| key x; value x |]
+                    | Tuple read -> group next text visit '(' ')' (read x)
+                    | Pair(key, value) -> group next text visit '(' ')' [| key x; value x |]
                     | Sequence ->
                         text.Append '[' |> ignore
 
                         for item in x :?> IEnumerable do
-                            write text visit item
+                            write next text visit item
 
                         text.Append ']' |> ignore
-                    | Record(names, read) ->
+                    | Record(_, sorted, read) ->
                         text.Append '{' |> ignore
+                        let values = read x
 
                         // In the sequence of the names: a record and an anonymous record with the same fields
                         // are equal, and a new sequence of the fields in the source does not change the hash.
-                        for name, value in Array.zip names (read x) |> Array.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(a, b)) do
+                        for name, i in sorted do
                             text.Append(name).Append('=') |> ignore
-                            write text visit value
+                            write next text visit values[i]
 
                         text.Append '}' |> ignore
-                    | Union read ->
-                        let case, fields = read x
-                        text.Append('<').Append(case) |> ignore
-                        Array.iter (write text visit) fields
+                    | Union(tagOf, cases) ->
+                        let name, readFields = cases[tagOf x]
+                        text.Append('<').Append(name) |> ignore
+                        Array.iter (write next text visit) (readFields x)
                         text.Append '>' |> ignore
                     | Unordered ->
                         invalidArg
                             "value"
-                            $"FeTL cannot hash a value of type {t.Name}: the sequence of its items is not constant. Use a Map, a Set, a list or an array."
+                            $"FeTL cannot hash a value of type {t.Name}: use a Map, a Set, a list, an array, or another ordered collection."
                     | Opaque ->
                         invalidArg
                             "value"
                             $"FeTL cannot hash a value of type {t.FullName}. Use a record, a union, a tuple or a collection of these, or implement IHashable."
 
-    and private group text visit (first: char) (last: char) (items: obj[]) =
+    and private group depth text visit (first: char) (last: char) (items: obj[]) =
         text.Append first |> ignore
-        Array.iter (write text visit) items
+        Array.iter (write depth text visit) items
         text.Append last |> ignore
 
     /// The short text of the arguments of a node, for a file name: `AAPL_20`, `symbol=AAPL_window=20`.
@@ -181,12 +245,12 @@ module internal Canonical =
                 match shapeOf (x.GetType()) with
                 | Tuple read -> read x |> Seq.map label |> join
                 | Pair(key, value) -> join [ label (key x); label (value x) ]
-                | Record(names, read) ->
+                | Record(names, _, read) ->
                     Seq.map2 (fun name value -> (let text = label value in if text = "" then "" else $"{name}={text}")) names (read x)
                     |> join
-                | Union read ->
-                    let case, fields = read x
-                    join (Seq.append [ case ] (Seq.map label fields))
+                | Union(tagOf, cases) ->
+                    let name, readFields = cases[tagOf x]
+                    join (Seq.append [ name ] (Seq.map label (readFields x)))
                 | Sequence ->
                     let items = x :?> IEnumerable |> Seq.cast<obj> |> Seq.truncate 5 |> Seq.map label |> Seq.toArray
                     if items.Length < 5 then join items else ""
@@ -209,7 +273,7 @@ module Hash =
     /// The canonical text of a value. `visit` gets each `IHashable` value in it, in sequence.
     let internal canonicalWith (visit: obj -> unit) (value: 'T) : string =
         let text = StringBuilder()
-        Canonical.write text visit (box value)
+        Canonical.write 0 text visit (box value)
         text.ToString()
 
     /// The canonical text of a value: the text that `ofValue` hashes. Use it to find why two hashes are different.
@@ -223,4 +287,4 @@ module Hash =
 
     /// One hash from a sequence of hashes.
     let combine (hashes: Hash seq) : Hash =
-        hashes |> Seq.map (fun hash -> hash.Value) |> String.concat "," |> ofText
+        hashes |> Seq.map _.Value |> String.concat "," |> ofText

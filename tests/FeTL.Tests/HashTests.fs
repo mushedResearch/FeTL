@@ -1,7 +1,11 @@
 module FeTL.Tests.HashTests
 
 open System
+open System.Collections
+open System.Collections.Concurrent
+open System.Collections.Frozen
 open System.Collections.Generic
+open System.Collections.Immutable
 open Microsoft.VisualStudio.TestTools.UnitTesting
 open FeTL
 
@@ -10,6 +14,8 @@ type Window = { Symbol: string; Days: int }
 type Side =
     | Buy
     | Sell of limit: float
+
+type CyclicBox = { mutable Next: CyclicBox option }
 
 [<TestClass>]
 type HashTests() =
@@ -56,6 +62,39 @@ type HashTests() =
         Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue (fun (x: int) -> x + 1) |> ignore) |> ignore
         Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue (Dictionary<string, int>()) |> ignore) |> ignore
         Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue (obj ()) |> ignore) |> ignore
+
+    [<TestMethod>]
+    member _.UnorderedCollectionsAreRejected() =
+        let immutableDict = ImmutableDictionary.CreateRange [ KeyValuePair("a", 1); KeyValuePair("b", 2) ]
+        let frozenDict = [ KeyValuePair("a", 1); KeyValuePair("b", 2) ].ToFrozenDictionary()
+        let hashtable = Hashtable()
+        hashtable["a"] <- 1
+        let bag = ConcurrentBag<int>([ 1; 2 ])
+
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue immutableDict |> ignore) |> ignore
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue frozenDict |> ignore) |> ignore
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue hashtable |> ignore) |> ignore
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue bag |> ignore) |> ignore
+
+        // Ordered immutable/sorted collections remain hashable.
+        Assert.AreEqual(
+            Hash.ofValue (ImmutableSortedDictionary.CreateRange [ KeyValuePair("b", 2); KeyValuePair("a", 1) ]),
+            Hash.ofValue (ImmutableSortedDictionary.CreateRange [ KeyValuePair("a", 1); KeyValuePair("b", 2) ])
+        )
+
+    [<TestMethod>]
+    member _.MultiDimensionalPrimitiveArraysIncludeShapeInHash() =
+        let a = Array2D.init 2 3 (fun r c -> r * 3 + c + 1)
+        let b = Array2D.init 3 2 (fun r c -> r * 2 + c + 1)
+        Assert.AreNotEqual(Hash.ofValue a, Hash.ofValue b)
+        StringAssert.Contains(Hash.canonical a, "raw:Int32[2,3]:")
+        StringAssert.Contains(Hash.canonical b, "raw:Int32[3,2]:")
+
+    [<TestMethod>]
+    member _.CyclicValuesThrowArgumentException() =
+        let node = { Next = None }
+        node.Next <- Some node
+        Assert.ThrowsExactly<ArgumentException>(fun () -> Hash.ofValue node |> ignore) |> ignore
 
     [<TestMethod>]
     member _.ANodeInTheArgumentsIsADependency() =

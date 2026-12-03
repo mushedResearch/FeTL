@@ -297,3 +297,94 @@ type FileSetTests() =
         Assert.AreNotEqual(wait (Engine().Run Source.eachRun), wait (Engine().Run Source.eachRun))
         let engine = Engine()
         Assert.AreEqual(wait (engine.Run Source.eachRun), wait (engine.Run Source.eachRun))
+
+    [<TestMethod>]
+    member _.PreviousFileSetIsPreservedOnNoOpOrFailureAndRejectsBlobReads() =
+        let store = LocalStore(tempFolder ())
+        let trigger = Etl.param<int> "trigger"
+        let mode = ref "v1"
+
+        let writeText (text: string) (s: Stream) =
+            let data = System.Text.Encoding.UTF8.GetBytes text
+            s.WriteAsync(data, 0, data.Length)
+
+        let site =
+            Etl.files "site" trigger store (fun out ->
+                etl {
+                    let! _ = trigger
+
+                    match mode.Value with
+                    | "v1" -> do! out.Write("a.txt", writeText "one")
+                    | "v2" ->
+                        do! out.Write("a.txt", writeText "two")
+                        do! out.Write("b.txt", writeText "b")
+                    | "fail" ->
+                        do! out.Write("a.txt", writeText "broken")
+                        return failwith "interrupted build"
+                    | _ -> ()
+                })
+
+        let checkPrev =
+            Etl.node "check-prev" site (Sink.file store json) (etl {
+                match!
+                    Etl.changes
+                        (fun (old: FileSet) (now: FileSet) ->
+                            // Calling Blob or Blobs on a previous FileSet must throw InvalidOperationException.
+                            Assert.ThrowsExactly<InvalidOperationException>(fun () -> old.Blob "a.txt" |> ignore)
+                            |> ignore
+
+                            Assert.ThrowsExactly<InvalidOperationException>(fun () -> old.Blobs |> ignore) |> ignore
+                            let delta = Diff.files old now
+                            delta.New |> Array.map _.Path)
+                        site
+                with
+                | Delta added -> return String.concat "," added
+                | Whole _ -> return "whole"
+                | Same -> return "same"
+            })
+
+        let run (n: int) =
+            let engine = Engine()
+            engine.Set(trigger, n)
+            wait (engine.Run checkPrev)
+
+        // v1 -> v2 rotates v1 to files.previous.json and diffs cleanly while rejecting old.Blob/old.Blobs.
+        Assert.AreEqual("whole", run 1)
+        mode.Value <- "v2"
+        Assert.AreEqual("b.txt", run 2)
+
+        // Forced no-op rebuild with identical v2 files must NOT overwrite files.previous.json.
+        let prevPath = Path.Combine(store.Root, site.Slot.Path "files.previous.json")
+        let prevBefore = File.ReadAllText prevPath
+        Assert.AreEqual("b.txt", run 3)
+        Assert.AreEqual(prevBefore, File.ReadAllText prevPath)
+
+        // Failed rebuild must NOT corrupt files.previous.json either.
+        mode.Value <- "fail"
+        let failingEngine = Engine()
+        failingEngine.Set(trigger, 4)
+        failureOf (fun () -> failingEngine.Run site) |> ignore
+        Assert.AreEqual(prevBefore, File.ReadAllText prevPath)
+
+    [<TestMethod>]
+    member _.FolderSourceInvalidatesOnFileRenameWithSameLengthAndTime() =
+        let dir = tempFolder ()
+        let a = Path.Combine(dir, "a.txt")
+        let b = Path.Combine(dir, "b.txt")
+        let stamp = DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc)
+        File.WriteAllText(a, "same")
+        File.SetLastWriteTimeUtc(a, stamp)
+
+        let folder = Source.folder dir
+        let first = wait (Engine().Run folder)
+
+        // Rename without changing file count, total length, or LastWriteTimeUtc.
+        File.Move(a, b)
+        File.SetLastWriteTimeUtc(b, stamp)
+        let second = wait (Engine().Run folder)
+
+        Assert.AreEqual(first.Files, second.Files)
+        Assert.AreEqual(first.Length, second.Length)
+        Assert.AreEqual(first.Modified, second.Modified)
+        Assert.AreNotEqual(first.Digest, second.Digest)
+        Assert.AreNotEqual(Hash.ofValue first, Hash.ofValue second)

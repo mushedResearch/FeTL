@@ -127,8 +127,9 @@ S3 object, the largest date in a table. A source can read only sources.
 
 - `Source.file` is a file, identified by its size and its time. `Source.fileContent` is a file, identified by its
   content: the engine reads the file in each run.
-- `Source.folder (path, "*.csv")` is a large folder, identified by the number of its files, the sum of their sizes
-  and the time of the newest change. The engine reads the list of the files, and not their content.
+- `Source.folder (path, "*.csv")` is a large folder, identified by the number of its files, the sum of their sizes,
+  the time of the newest change, and a digest of each file's relative path, size and modification time. The engine
+  reads file metadata only, not file contents.
 
 Two node objects with one id are one node for the run: the engine runs its code one time. Thus a function can
 make a node again each time that it is called. `()` is the arguments of a node with no arguments, for example
@@ -185,14 +186,19 @@ forced.Run(prices).Wait()
 ### Hashes
 
 `Hash.ofValue` gives the same hash in each process. It accepts numbers, text, dates, enumerations, tuples,
-records, unions, lists, arrays, `Map`, `Set` and nodes. A different value is an error, for example a function or
-a `Dictionary`. `Hash.canonical` gives the text that the hash is made from.
+records, unions, nodes, and deterministic ordered collections (`list`, arrays including multi-dimensional primitive
+arrays, `ResizeArray`, `Map`, `Set`, `SortedDictionary`, `SortedSet`, `SortedList`, `ImmutableList`,
+`ImmutableArray`, `ImmutableSortedSet`, `ImmutableSortedDictionary`, and `IHashable` values). Unordered
+collections (`Dictionary`, `HashSet`, `ImmutableDictionary`, `FrozenDictionary`, `Hashtable`, `ConcurrentBag`),
+functions, opaque objects, and cyclic graphs are errors. `Hash.canonical` gives the text that the hash is made
+from.
 
 ### File names
 
 A sink gets a `Slot` (the name, a label and the id). `Slot.Path "parquet"` is `name/label-id16.parquet`, and
-`Slot.Ident` is `name_id16`, for a table. The label is the text of the arguments that are not nodes. The name
-can contain `/`. `node.Slot` gives the slot with no run.
+`Slot.Ident` is `name_id16` (prefixed with `_` when the name starts with a digit), for a table. The label is the
+text of the arguments that are not nodes. The name can contain `/` (no leading/trailing `/`, no `.`/`..` segments,
+and not starting with the reserved `_fetl` prefix). `node.Slot` gives the slot with no run.
 
 ## Nodes that the code makes
 
@@ -254,9 +260,11 @@ The rules for the code of a stored node that reads more than its arguments:
 - The code before the last read must use only the arguments and the values that it read. If it uses a clock or
   a file that is not a source, its reads can be different from the trace. The node then builds.
 - The run loads the value of each read before the last read.
-- The stop of the engine is an `OperationCanceledException` at the `let!`. The `finally` and `use` of the code
-  run. If the code catches the exception, the engine stops it again at its next effect and does not use its
-  result.
+- The stop of the engine uses an internal cutoff signal at the `let!`: `finally` and `use` blocks run, while
+  `try ... with` handlers are bypassed so user `OperationCanceledException` or catch-all blocks never confuse a
+  cache hit with cancellation.
+- A caught failure of a dynamic read is recorded in the trace (by exception type and message), so the node
+  reuses while the failure is unchanged and rebuilds if the failure changes or the dependency recovers.
 - Code that writes its output before its last read builds in each run. `Etl.file` and `Etl.files` tell the
   engine at the first write. `Etl.slot` is a write for the engine: ask for the slot after the last read.
 - The answer of a handler of `Engine.HandleRead` is a read: see "Plug points".
@@ -303,8 +311,8 @@ let largest =
 
 ### Recursion and cycles
 
-- The read of a node is a call, and the engine keeps the calls on the heap: see "How the code of a node runs".
-  The tests run a recursion of 30,000 nodes, and a chain of 30,000 nodes in the arguments.
+- The engine runs nodes as native .NET tasks and yields when the execution stack runs low: see "How the code of a
+  node runs". The tests run a recursion of 30,000 nodes, and a chain of 30,000 nodes in the arguments.
 - A run comes to each node that the root reads, and reads its stamp. A run of a large tree thus reads many
   stamps, also when it builds nothing.
 - A cycle of nodes is an error, and FeTL does not find a fixed point. The failure names the nodes:
@@ -312,10 +320,11 @@ let largest =
 
 ### A plan and the graph
 
-- `Engine.Plan` writes nothing. It runs the sources and the code of the `Etl.calc` nodes. It also runs the code
-  of a stored node whose last build read more than its arguments.
-- A plan stops that code at the first read that is different, or whose content is not known because the node of
-  the read builds. The plan loads the values that the code gets before that read.
+- `Engine.Plan` writes nothing. It runs the sources, `Etl.calc` nodes, and tracked `Engine.HandleRead` effects,
+  and replays stored nodes whose last build read more than their arguments.
+- A plan stops a non-source node with `Unknown` before executing external tasks, `Etl.scratch`, `Etl.workspace`,
+  or untracked `Engine.Handle` effects, and stops at the first read that is different or whose content is unknown.
+  The plan loads only the values read before that point.
 - A plan has only the nodes that it came to. The nodes that the code reads after such a read are not in the plan.
 - `Step.Reads` is the nodes that the code of a step read outside its arguments. `Graph.mermaid` shows each of
   them with a dotted arrow. `Graph.nodes` has only the nodes in the arguments.
@@ -374,8 +383,10 @@ let index =
 - `Etl.previous` gives the last output of the node that runs, or nothing when the sink has no complete output.
   Ask for it before the code changes the output.
 - A sink keeps the version before the current one only when it is made for that. `Sink.fileWithPrevious` keeps a
-  second file, `name/label-id16.previous.ext`. `Etl.files` keeps a second manifest. `Sink.file` and `Etl.file`
-  keep only the current version.
+  second file, `name/label-id16.previous.ext`. `Etl.files` keeps a second manifest (`files.previous.json`); a
+  previous `FileSet` holds manifest metadata only (`.Files` and `Diff.files` work, while `.Blob`/`.Blobs` raise
+  `InvalidOperationException`). Both rotate the previous version only when content actually changes, never on
+  no-op or failed builds. `Sink.file` and `Etl.file` keep only the current version.
 - A sink keeps one older version. If the input changed two times between two builds of the node that reads it,
   the result is `Whole`.
 - After a build that stopped, the node has no complete output. `Etl.previous` then gives nothing, and each change
@@ -385,12 +396,12 @@ let index =
 
 | Plug point | Type | In the library | What you add |
 | --- | --- | --- | --- |
-| A place for files | `IStore` (6 members) | `LocalStore` | S3: `Uri` gives `s3://bucket/key`, `Write` and `Import` are an upload |
+| A place for files | `IStore` (8 members, cancellation-aware) | `LocalStore` | S3: `Uri` gives `s3://bucket/key`, `Write` and `Import` are an upload |
 | A file format | `Codec<'T>` | none: see "A codec" | JSON, Parquet, Arrow, CSV, arrays of numbers |
-| A place for outputs | `Sink<'T>` (`Stamp`, `Save`, `Load`, `Previous`) | `Sink.file`, `Sink.fileWithPrevious` | A table in DuckDB or in a database |
+| A place for outputs | `Sink<'T>` (`Stamp`, `Save`, `Load`, `Previous`, cancellation-aware) | `Sink.file`, `Sink.fileWithPrevious` | A table in DuckDB or in a database |
 | External data | `Etl.source` | `Source.file`, `Source.fileContent`, `Source.folder` | An S3 object, a prefix, a table |
-| A service | `Engine.Handle` and `Etl.perform` | none | A connection to a database, an S3 client |
-| External data that a service reads | `Engine.HandleRead` and `Etl.perform` | none | A row of a table, the list of the objects below a prefix |
+| A service | `IEffect<'R>`, `Engine.Handle`, `Etl.perform` | none | A connection to a database, an S3 client |
+| External data that a service reads | `IEffect<'R>`, `Engine.HandleRead`, `Etl.perform` | none | A row of a table, the list of the objects below a prefix |
 
 For a tool that reads and writes files by address, such as DuckDB, use `Etl.file`. The code gets a `Blob` and
 writes it with `Blob.WriteFile`. The store gives the address to write to, and the file gets its final name only
@@ -418,14 +429,18 @@ A sink keeps the stamp of an output: the trace of the build and the content hash
 - `Previous` gives the version before the current one, for `Etl.changes`. A sink that keeps one version uses
   `Sink.noPrevious`.
 
-A handler of `Engine.HandleRead` answers an effect, and the answer is a read of the node that made the effect:
+A plug-in effect implements `IEffect<'R>` so the compiler checks its return type at both `Etl.perform` and
+`Engine.Handle` / `Engine.HandleRead` (handlers match concrete types, base classes, and interfaces). A handler of
+`Engine.HandleRead` records its answer as a traced read of the node:
 
 ```fsharp
-type Rate = Rate of currency: string
+type Rate =
+    | Rate of currency: string
+    interface IEffect<float>
 
 let price =
     Etl.node "price" 100.0 (Sink.file store json) (etl {
-        let! (rate: float) = Etl.perform (Rate "EUR")
+        let! rate = Etl.perform (Rate "EUR")
         return 100.0 * rate                                // the work, after the last read
     })
 
@@ -489,7 +504,7 @@ let frames (scene: Node<Blob>) =
     Etl.files "frames" (scene, Proc.Version("blender", [ "--version" ])) store (fun out ->
         etl {
             let! input = scene
-            let! _ = Proc.Run(cli { Exec "blender"; Arguments [ "-b"; input.Uri; "-o"; out.Scratch + "/frame_####" ] })
+            let! _ = Proc.Run("blender", arguments = [ "-b"; input.Uri; "-o"; out.Scratch + "/frame_####" ])
             do! out.RegisterFolder(out.Scratch, "*.png")
         })
 ```
@@ -504,8 +519,8 @@ frames/a1b2c3d4e5f60718.files.json.stamp        the stamp of the node
   set, not the folder: a file of an older build that is not in the manifest stays in the store.
 - The content hash of the node is the hash of the manifest. The nodes after it run again only when a file is new,
   different or gone.
-- `Register` reads each file one time for its hash. A file that is in the last manifest with the same hash does
-  not go to the store again.
+- `Register` reads each file one time for its hash; `Write` hashes the stream on the fly without re-reading. A file
+  that is in the last manifest with the same hash does not go to the store again.
 - A file goes to the store with `IStore.Import`. `LocalStore` moves a file of the scratch folder, with no second
   write, and it copies a file of a different folder.
 
@@ -522,37 +537,34 @@ have a workspace. FeTL does not trust a workspace: each run makes the hash of ea
 
 ## A process
 
-`Proc.Run` starts a process and gives its exit code, its output and its error output. Fli describes the command
-(`cli { ... }`), and FeTL starts the process with its own code:
+`Proc.Run` and `Proc.Shell` start a process and return its exit code, standard output, and standard error
+(`ProcessOutput`), either from direct named arguments or from a reusable `ProcessSpec` (`Proc.Spec`,
+`Proc.ShellSpec`):
 
 ```fsharp
 let commit =
     Etl.node "commit" repository (Sink.file store json) (etl {
         let! folder = repository
-        let! result = Proc.Run(cli { Exec "git"; Arguments [ "rev-parse"; "HEAD" ]; WorkingDirectory folder.Path })
+        let! result = Proc.Run("git", arguments = [ "rev-parse"; "HEAD" ], workingDirectory = folder.Path)
         return result.Text
     })
 ```
 
-- The output and the error output are read while the process runs, each by its own reader.
-- A cancellation of the run stops the process and each process that it started. `CancelAfter` of the description
-  does the same after its time, and the result is a `TimeoutException`.
-- An exit code that is not in `okExitCodes` (0 if not given) is a `ProcessFailedException`, with the command and
-  the last lines of the error output.
-- The folder of the process is the scratch folder of the node, if the description gives none.
-- `onLine` gets each line while the process runs.
-- `Proc.Version(program, arguments)` is a source: the first line that the tool writes for its version.
-- FeTL does not apply `Verb`, `UserName`, `Credentials`, `WindowStyle` and `Output` of a description: a
-  description with one of them is an error.
-
-FeTL does not call `Command.execute` and `Command.executeAsync` of Fli. In Fli 1.1001.0 they do not end for a
-process that writes more than the pipe holds, and they do not stop a process after a cancellation:
-[tests/FliChecks/fli-checks.fsx](tests/FliChecks/fli-checks.fsx) shows the two.
+- Standard output and standard error are drained concurrently by independent readers while the process runs.
+- A cancellation of the run stops the process tree (and a pre-cancelled token never starts the process). `timeout`
+  kills the process tree after its duration and raises `TimeoutException`.
+- An exit code that is not in `okExitCodes` (`[ 0 ]` by default) raises `ProcessFailedException`, with the command
+  and the last lines of standard error.
+- When `workingDirectory` is omitted, the process runs in the node's scratch folder.
+- `onLine` receives each line of output/error as the process runs.
+- `Proc.Shell(command, ?shell, ...)` runs a command under a `Shell` (`Sh`, `Bash`, `Zsh`, `Cmd`, `PowerShell`,
+  `Pwsh`, `Wsl`, or `Custom(program, flag)`).
+- `Proc.Version(program, arguments)` is a source: the first non-empty line that the tool writes for its version.
 
 ## HTTP
 
-In the code of a node, FsHttp works with no help: `let!` gets the result of `Request.sendAsync`, and the request
-stops with the run. `Http` has the nodes that each pipeline writes:
+In the code of a node, FsHttp works with no help: `let!` gets the result of `Request.sendAsync` or
+`Request.sendTAsync`, and the request stops with the run. `Http` has the nodes that each pipeline writes:
 
 ```fsharp
 let prices =
@@ -565,7 +577,8 @@ let prices =
 - `Http.fetch` is the download for a server that gives no ETag, no time and no length (form 3). Its trigger is a
   source of time. With the same body, the nodes after it do not run.
 - The function makes the request, thus a secret is in no argument, no hash and no log.
-- A status that is not 2xx is an `HttpFailedException`.
+- A status that is not 2xx is an `HttpFailedException`. Transient errors are checked before clearing an existing
+  stamp, so a failed retry never clobbers a prior valid output.
 
 An `HttpPolicy` has the retries and the limit. `Http` uses `HttpPolicy.Default`: 3 retries, a first delay of
 1 second, and 8 requests at the same time. Use one policy for one server.
@@ -574,52 +587,40 @@ An `HttpPolicy` has the retries and the limit. `Http` uses `HttpPolicy.Default`:
   408, 429, 500, 502, 503 and 504. A different status, for example 404, gets no retry.
 - The delay becomes two times as long after each retry. If the server gives `Retry-After`, the delay is that time.
 - A download that stops in the body starts again from its start.
-- `policy.Send request` gives code the same retries and the same limit. It sends again only a request whose
-  method is safe to send again: GET, HEAD, PUT, DELETE and OPTIONS. A POST gets no retry.
+- Only requests whose HTTP method is safe to retry (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) are retried; `POST`
+  gets no retry. `policy.Send request` gives code the same retries and concurrency limit.
 - A cancellation of the run stops a request and a delay.
 
 ## How the code of a node runs
 
-The code of a node is effectful code: [EffectfulCode](src/FeTL/Effects/EffectfulCode.fs), a copy of the file of
-FCCTT. `etl { }` makes a value of type `Etl<'T>`. In it:
+`etl { }` builds a lightweight `Etl<'T>` (`IRunContext -> Task<'T>`) compiled directly over F#'s native `task { }`
+state machines with synchronous fast paths for cache hits and immediate effects:
 
 | Construct | What it gets |
 | --- | --- |
 | `let!` on a node, or on an array of nodes | The value of the node, or an array of the values. The nodes of an array run at the same time |
 | `let!` on `Etl.changes differ node` | The change of the value of the node: see "The change of an input" |
-| `let!` on a `Task<'T>`, a `Task`, a `ValueTask<'T>` or a `ValueTask` | The result of the task |
+| `let!` on a `Task<'T>`, a `Task`, a `ValueTask<'T>`, a `ValueTask`, or any awaitable | The result of the task |
 | `let!` on an `Async<'T>` | The result. The computation starts with the cancellation token of the run |
 | `let!` on other `Etl<'T>` code | The result of that code |
 | `for` on an `IAsyncEnumerable<'T>` | Each item. The enumerator gets the cancellation token of the run |
 | `let! token = Etl.cancellationToken` | The cancellation token of the run |
 
-The code does not call the engine. It makes an effect (`Effect.Need`, `Effect.Await`, `Effect.Changes`, or an
-effect of a plug-in) and stops. The engine answers the effect, and the code continues. Thus:
+Each node body runs against an engine-supplied execution context:
 
-- The engine sees each node that the code reads, and it puts the read in the trace.
-- The engine can stop the code at an effect, when the output is current.
-- A failure of an answer is raised in the code at the `let!`. A `try` there can catch it.
-- A test can give different answers to the same code: `Engine.Handle`.
-- Code that waits uses no thread.
+- The engine sees each node and tracked `Engine.HandleRead` effect that the code reads, and records it in the trace.
+- When replaying a stored node whose recorded reads all match, the engine stops the body with an internal cutoff
+  signal that runs `finally`/`use` cleanup without triggering `try ... with` handlers.
+- A failure of a read, task, or handler is raised at the `let!`, where `try ... with` can catch it.
+- Typed plug-in effects (`IEffect<'R>`) let tests and applications swap services via `Engine.Handle` /
+  `Engine.HandleRead`.
+- Code that awaits tasks or other nodes holds no thread while waiting.
+- Deep node graphs (30,000+ levels) stay off the call stack via `RuntimeHelpers.TryEnsureSufficientExecutionStack()`
+  + `Task.Yield()` guards, adding zero overhead on shallow graphs.
 
-The code is a value in a node, thus it runs in the dynamic mode of EffectfulCode (`deferDynamic`). The engine
-drives each frame itself (`Frame.MoveNext`, `Frame.Resume`, `Frame.Fail`) because an answer can be a task. It
-does not use `Scheduler.run`.
-
-The read of a node is a call:
-
-- The code of the node that is read runs in a frame of its own. `Frame.Caller` of that frame is the frame that
-  waits for the value.
-- One loop runs the frame, then the frame that it called, and gives each result to the caller. The depth of the
-  calls is thus on the heap, and not on the stack of the thread.
-- The code of the engine is effectful code too: the check of a stamp, the build and the answer to an effect are
-  frames of the same loop.
-- `Frame.Context` of the code of a node is the state of that node in the run: its trace, its stamp and its times.
-- A loop that waits for a task stops, and continues on a thread of the pool when the task ends.
-
-The nodes in the arguments of a node run at the same time, each in a loop of its own. The nodes of an array that
-the code reads with one `let!` do the same. `Engine(maxParallel = n)` limits the code that runs at the same time.
-Code that waits is not in that number.
+The nodes in the arguments of a node run concurrently, as do arrays of nodes read with a single `let!`.
+`Engine(maxParallel = n)` limits how many nodes execute CPU work at the same time; nodes waiting on child nodes or
+async tasks release their slot until resumed.
 
 A `Limit` is a second limit for the nodes that share it, for example the nodes that open a large store:
 
@@ -653,9 +654,8 @@ code that accepts a token, for example to `HttpClient`. After the cancellation:
   `finally` and `use` then run.
 - The run ends with `OperationCanceledException`, not with `NodeFailedException`.
 - A node that stopped has no stamp, and the next run builds it.
-
-A store and a sink get no token. The engine stops its wait for them, and a sink that continues gives a complete
-output with its stamp.
+- The engine passes the cancellation token to `IStore` and `Sink<'T>` operations, so cancelled writes abort cleanly
+  and leave no partial file or stamp.
 
 ## The events of a run
 
@@ -733,8 +733,8 @@ The members of `Engine`:
 | Member | What it does |
 | --- | --- |
 | `Set(parameter, value)` | Gives the value of a parameter, before the run reads it |
-| `Handle<'E, 'R>(handler)` | Answers the effects of type `'E` that the code makes with `Etl.perform` |
-| `HandleRead<'E, 'R>(handler)` | The same, and the answer is a read of the node that made the effect |
+| `Handle<'E, 'R when 'E :> IEffect<'R>>(handler)` | Answers typed effects of type `'E` (including subclasses and interfaces) performed via `Etl.perform` |
+| `HandleRead<'E, 'R when 'E :> IEffect<'R>>(handler)` | The same, and records the answer as a traced read of the node |
 | `Force node` | Builds a node with a sink, also when its stamp is current |
 | `Run node` | Gives the value of a node |
 | `Ensure node` | Makes the output of a node current, and does not load its value |
@@ -770,12 +770,14 @@ The other types:
 
 | Type | Fields and members |
 | --- | --- |
+| `IEffect<'R>` | Marker interface for a typed plug-in effect handled by `Engine.Handle` / `Engine.HandleRead` |
 | `Slot` | `Name`, `Label`, `Id`; `Key` (`name/label-id16`), `Path ext` (`name/label-id16.ext`), `Ident` (`name_id16`) |
 | `Blob` | `Store`, `Key`, `Uri`, `Exists()`, `OpenRead()`; `Content` after `Write` or `WriteFile` |
 | `FileStamp` | `Path`, `Length`, `Modified`: the value of `Source.file` |
 | `FileContent` | `Path`, `Content`: the value of `Source.fileContent` |
-| `FolderStamp` | `Path`, `Files`, `Length`, `Modified`: the value of `Source.folder` |
+| `FolderStamp` | `Path`, `Files`, `Length`, `Modified`, `Digest`: the value of `Source.folder` |
 | `FileSet` | `Files` (each with `Path`, `Length`, `Content`), `Blob path`, `Blobs`: the value of `Etl.files` |
+| `ProcessSpec`, `Shell`, `ProcessOutput` | Process specification, shell choice, and captured exit code/stdout/stderr for `Proc` |
 | `Limit` | `Places`: see `Etl.limit` |
 | `RunEvent` | `Time`, `Node`, `Kind` (`Started`, `Ended of Step`, `Failed of exn`); `Text` |
 | `Change<'T, 'D>` | `Same`, `Delta of 'D`, `Whole of 'T`: the result of `Etl.changes` |
@@ -807,6 +809,19 @@ The other types:
 - **It does not skip a node whose code gives different bytes for the same inputs.** The result is correct, and
   the nodes after it run.
 
+## Changes in version 0.3.0
+
+| Version 0.2.0 | Version 0.3.0 |
+| --- | --- |
+| Untyped user effects (`Etl.perform (e: 'E) : Etl<'R>`) | User effects implement `IEffect<'R>` so `Etl.perform`, `Engine.Handle`, and `Engine.HandleRead` type-check return types at compile time |
+| `IStore` had 6 methods without `CancellationToken` | `IStore` takes a `CancellationToken` on every async method and adds `TryOpenRead` and `Delete` |
+| `Sink<'T>` methods took no `CancellationToken` | `Sink.Stamp`, `Save`, `Load`, and `Previous` take a `CancellationToken` |
+| `Proc` wrapped the `Fli` package (`Launch.ofExec`/`ofShell`) | `Fli` dependency removed; native `ProcessSpec`, `Shell`, `Proc.Spec`, `Proc.ShellSpec`, `Proc.Run`, and `Proc.Shell` |
+| `FolderStamp` tracked count, bytes, and latest timestamp | `FolderStamp` also includes `Digest` so renames and same-size replacements invalidate downstream nodes |
+| `FileSet` from `Etl.previous` allowed `.Blob`/`.Blobs` calls | `FileSet` from `Etl.previous` rejects `.Blob`/`.Blobs` with `InvalidOperationException` (`Files` and `Diff.files` remain supported) |
+
+Version 0.3.0 also replaces the vendored `EffectfulCode.fs` and self-hosted engine strands with a task-based `Etl<'T>` runner and native `task { }` engine, fixes idempotency/concurrency/cancellation edge cases across `Engine`, `Store`, `Node`, `Hash`, `Process`, and `Http`, and preserves v0.1.0/v0.2.0 node IDs.
+
 ## Changes in version 0.2.0
 
 | Version 0.1.0 | Version 0.2.0 |
@@ -830,9 +845,9 @@ Version 0.2.0 has these new parts: `Etl.forEach`, `Etl.changes`, `Etl.previous`,
 dotnet test FeTL.slnx -c Release
 ```
 
-The library targets .NET 10. It has two package references: Fli, for the description of a command, and FsHttp,
-for the HTTP requests. The tests use MSTest, and DuckDB.NET for the DuckDB example. The tests of the processes
-need Linux with `bash`: they read `/proc` and use GNU `cp`.
+The library targets .NET 10. It has one package reference: FsHttp, for the HTTP requests. The tests use MSTest,
+and DuckDB.NET for the DuckDB example. The tests of the processes need Linux with `bash`: they read `/proc` and
+use GNU `cp`.
 
 To release a version, push a tag such as `v0.1.0`. The Release workflow runs the tests, packs that version and
 pushes it to nuget.org with the `NUGET_TOKEN` secret of the repository.
@@ -840,5 +855,4 @@ pushes it to nuget.org with the `NUGET_TOKEN` secret of the repository.
 ## Licence
 
 FeTL is under the MIT License: see [LICENSE](LICENSE).
-Credit for orgination of the alebraic effects deisgn: https://github.com/zhxxch/EffectfulCode
 

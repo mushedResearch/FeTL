@@ -697,3 +697,10 @@ type PipelineTests() =
 
         Assert.ThrowsExactly<ArgumentException>(fun () -> Etl.calc "bad name!" () (etl { return 0 }) |> ignore)
         |> ignore
+
+        for invalid in [ ""; "prices/"; "/prices"; "a//b"; "."; "a/./b"; "a/../b"; "_fetl"; "_fetl/log" ] do
+            Assert.ThrowsExactly<ArgumentException>(fun () -> Etl.calc invalid () (etl { return 0 }) |> ignore)
+            |> ignore
+
+        let numeric = Etl.calc "2026/prices" () (etl { return 0 })
+        Assert.IsTrue(numeric.Slot.Ident.StartsWith "_2026_prices_", $"Unexpected Ident: {numeric.Slot.Ident}")

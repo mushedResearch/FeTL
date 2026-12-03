@@ -390,3 +390,61 @@ type HttpTests() =
         let fetched = Http.fetch "default-fetch" (server.Url "/b") Source.eachRun store "txt" get
         Assert.AreEqual("body", readText (wait (Engine().Run file)))
         Assert.AreEqual("body", readText (wait (Engine().Run fetched)))
+
+    [<TestMethod>]
+    member _.Transient503DoesNotClobberExistingOutputOrStamp() =
+        let mode = ref "ok-v1"
+        let mutable deletes = 0
+
+        use server =
+            new TestServer(fun context _ ->
+                match mode.Value with
+                | "ok-v1" -> respond context 200 "version-1"
+                | "always-503" -> respond context 503 "unavailable"
+                | "flaky-v2" ->
+                    mode.Value <- "ok-v2"
+                    respond context 503 "try again"
+                | _ -> respond context 200 "version-2")
+
+        let inner = LocalStore(tempFolder ()) :> IStore
+
+        let trackedStore =
+            { new IStore with
+                member _.Uri key = inner.Uri key
+                member _.Exists(key, ct) = inner.Exists(key, ct)
+                member _.TryOpenRead(key, ct) = inner.TryOpenRead(key, ct)
+                member _.OpenRead(key, ct) = inner.OpenRead(key, ct)
+                member _.Write(key, write, ct) = inner.Write(key, write, ct)
+                member _.WriteAt(key, write, ct) = inner.WriteAt(key, write, ct)
+                member _.Import(key, file, take, ct) = inner.Import(key, file, take, ct)
+
+                member _.Delete(key, ct) =
+                    Interlocked.Increment(&deletes) |> ignore
+                    inner.Delete(key, ct) }
+
+        let trigger = Etl.param<int> "trigger"
+        let fetched = quick.Fetch("feed", server.Url "/feed", trigger, trackedStore, "txt", get)
+
+        let run (n: int) =
+            let engine = Engine()
+            engine.Set(trigger, n)
+            engine.Run fetched
+
+        // First run succeeds and stores "version-1" with a valid stamp.
+        let first = wait (run 1)
+        Assert.AreEqual("version-1", readText first)
+        let deletesAfterFirst = deletes
+
+        // Second run hits persistent 503s: must fail WITHOUT clearing the existing stamp or file!
+        mode.Value <- "always-503"
+        let failure = failureOf (fun () -> run 2)
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (failure.InnerException :?> HttpFailedException).Status)
+        Assert.AreEqual(deletesAfterFirst, deletes, "503 failure must not call Stamp.clear.")
+        Assert.AreEqual("version-1", readText first)
+        Assert.IsTrue((wait (Stamp.read trackedStore first.Key CancellationToken.None)).IsSome)
+
+        // Third run hits one 503 then succeeds with 200 "version-2": stamp cleared only once after 200.
+        mode.Value <- "flaky-v2"
+        let updated = wait (run 3)
+        Assert.AreEqual("version-2", readText updated)
+        Assert.AreEqual(deletesAfterFirst + 1, deletes)

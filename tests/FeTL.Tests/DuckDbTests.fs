@@ -10,7 +10,9 @@ open FeTL
 open FeTL.Tests.Support
 
 /// A question to DuckDB that gives one number. The engine answers it with its database.
-type DuckNumber = DuckNumber of sql: string
+type DuckNumber =
+    | DuckNumber of sql: string
+    interface IEffect<float>
 
 /// A DuckDB database in a file.
 type Duck(path: string) =
@@ -44,12 +46,12 @@ type Duck(path: string) =
     /// of that statement. The value of the node is the name of the table. The stamps are rows of a table.
     member _.Table: Sink<string> =
         { Stamp =
-            fun slot ->
+            fun slot _ ->
                 match text $"SELECT stamp FROM fetl_stamps WHERE ident = '{slot.Ident}'" with
                 | null -> Task.FromResult None
                 | row -> Task.FromResult(Stamp.parse row)
           Save =
-            fun slot trace select ->
+            fun slot trace select _ ->
                 execute $"DELETE FROM fetl_stamps WHERE ident = '{slot.Ident}'"
                 // One statement: the table exists only with all its rows.
                 execute $"CREATE OR REPLACE TABLE {slot.Ident} AS {select}"
@@ -59,7 +61,7 @@ type Duck(path: string) =
                 let stamp = Stamp.format { Trace = trace; Content = content }
                 execute $"INSERT INTO fetl_stamps VALUES ('{slot.Ident}', '{stamp}')"
                 Task.FromResult(slot.Ident, content)
-          Load = fun slot -> Task.FromResult slot.Ident
+          Load = fun slot _ -> Task.FromResult slot.Ident
           Previous = Sink.noPrevious }
 
     interface IDisposable with

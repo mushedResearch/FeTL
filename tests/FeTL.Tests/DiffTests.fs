@@ -6,7 +6,9 @@ open FeTL
 open FeTL.Tests.Support
 
 /// The effect of a plug-in whose answer is data that the pipeline does not make.
-type Rate = Rate of currency: string
+type Rate =
+    | Rate of currency: string
+    interface IEffect<float>
 
 [<TestClass>]
 type DiffTests() =
@@ -187,3 +189,56 @@ type DiffTests() =
         rates["EUR"] <- 1.2
         Assert.AreEqual((120.0, Build), run ())
         Assert.AreEqual(2, counter["price"])
+
+    [<TestMethod>]
+    member _.FileWithPreviousPreservesPreviousVersionOnNoOpAndFailedSave() =
+        let store = LocalStore(tempFolder ())
+        let trigger = Etl.param<int> "trigger"
+        let value = ref [| "a" |]
+        let failWrite = ref false
+
+        let codec: Codec<string[]> =
+            { Ext = "json"
+              Write =
+                fun stream items ->
+                    if failWrite.Value then
+                        raise (System.InvalidOperationException "codec write failed")
+
+                    json.Write stream items
+              Read = json.Read }
+
+        let sink = Sink.fileWithPrevious store codec
+
+        let items =
+            Etl.node "items" trigger sink (etl {
+                let! _ = trigger
+                return value.Value
+            })
+
+        let run (n: int) =
+            let engine = Engine()
+            engine.Set(trigger, n)
+            wait (engine.Run items)
+
+        // Build v1 = ["a"], then v2 = ["a"; "b"] so previous = ["a"].
+        CollectionAssert.AreEqual([| "a" |], run 1)
+        value.Value <- [| "a"; "b" |]
+        CollectionAssert.AreEqual([| "a"; "b" |], run 2)
+
+        // No-op rebuild with same content ["a"; "b"] must keep previous = ["a"].
+        CollectionAssert.AreEqual([| "a"; "b" |], run 3)
+
+        match wait (sink.Previous items.Slot System.Threading.CancellationToken.None) with
+        | Some(prev, _) -> CollectionAssert.AreEqual([| "a" |], prev)
+        | None -> Assert.Fail "Expected previous version to remain intact after no-op rebuild."
+
+        // Failed save must not corrupt previous either.
+        value.Value <- [| "a"; "b"; "c" |]
+        failWrite.Value <- true
+        let failingEngine = Engine()
+        failingEngine.Set(trigger, 4)
+        failureOf (fun () -> failingEngine.Run items) |> ignore
+
+        match wait (sink.Previous items.Slot System.Threading.CancellationToken.None) with
+        | Some(prev, _) -> CollectionAssert.AreEqual([| "a" |], prev)
+        | None -> Assert.Fail "Expected previous version to remain intact after failed save."

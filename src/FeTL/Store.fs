@@ -13,24 +13,27 @@ type IStore =
     /// The address of the file of `key`, for a tool that reads by address: a path, or `s3://bucket/key`.
     abstract Uri: key: string -> string
 
-    abstract Exists: key: string -> Task<bool>
+    abstract Exists: key: string * token: CancellationToken -> Task<bool>
 
-    abstract OpenRead: key: string -> Task<Stream>
+    /// Opens the file of `key` for reading, or returns `None` when the file does not exist.
+    abstract TryOpenRead: key: string * token: CancellationToken -> Task<Stream option>
+
+    abstract OpenRead: key: string * token: CancellationToken -> Task<Stream>
 
     /// Writes the file of `key` through a stream. The file is under `key` only after `write` ended with no failure:
     /// a reader never gets a part of a file.
-    /// The result is the content hash of the file: equal files must have equal hashes. The store has the bytes
-    /// at the time of the write, thus FeTL does not read the file again for its hash. `HashingStream` makes the
-    /// hash from a stream.
-    abstract Write: key: string * write: (Stream -> Task) -> Task<Hash>
+    /// The result is the content hash of the file: equal files must have equal hashes.
+    abstract Write: key: string * write: (Stream -> CancellationToken -> Task) * token: CancellationToken -> Task<Hash>
 
     /// The same as `Write`, for a tool that writes to an address, for example DuckDB: `write` gets that address.
-    abstract WriteAt: key: string * write: (string -> Task) -> Task<Hash>
+    abstract WriteAt: key: string * write: (string -> CancellationToken -> Task) * token: CancellationToken -> Task<Hash>
 
     /// Puts a file of this computer in the store under `key`. With `take`, the store can move the file: the file
     /// is then not at its old place after the call. The file is under `key` only when it is complete.
-    /// The result is no hash: the caller read the file for its hash before the call.
-    abstract Import: key: string * file: string * take: bool -> Task
+    abstract Import: key: string * file: string * take: bool * token: CancellationToken -> Task
+
+    /// Deletes the file of `key` if it exists.
+    abstract Delete: key: string * token: CancellationToken -> Task
 
 /// A stream for the `Write` of a store: it gives each block to SHA-256 and to the stream below it.
 [<Sealed>]
@@ -43,7 +46,7 @@ type HashingStream(inner: Stream) =
 
     // The hash of the blocks is the hash of the file only if each block is after the block before it.
     let note (count: int) =
-        if inner.CanSeek && inner.Position <> appended then
+        if not moved && inner.CanSeek && inner.Position <> appended then
             moved <- true
 
         appended <- appended + int64 count
@@ -80,22 +83,22 @@ type HashingStream(inner: Stream) =
 
     override _.Write(buffer: byte[], offset: int, count: int) =
         note count
-        hash.AppendData(buffer, offset, count)
+        if not moved then hash.AppendData(buffer, offset, count)
         inner.Write(buffer, offset, count)
 
     override _.Write(buffer: ReadOnlySpan<byte>) =
         note buffer.Length
-        hash.AppendData buffer
+        if not moved then hash.AppendData buffer
         inner.Write buffer
 
     override _.WriteAsync(buffer: byte[], offset: int, count: int, token: CancellationToken) : Task =
         note count
-        hash.AppendData(buffer, offset, count)
+        if not moved then hash.AppendData(buffer, offset, count)
         inner.WriteAsync(buffer, offset, count, token)
 
     override _.WriteAsync(buffer: ReadOnlyMemory<byte>, token: CancellationToken) : ValueTask =
         note buffer.Length
-        hash.AppendData buffer.Span
+        if not moved then hash.AppendData buffer.Span
         inner.WriteAsync(buffer, token)
 
     // A codec can release the stream that it got. The store releases the stream below.
@@ -107,43 +110,64 @@ type HashingStream(inner: Stream) =
                 inner.Flush()
 
 /// A file in a store.
-// `before` runs one time, before the first write through this value: the file of a node tells the engine there
-// that its output changes.
+// `before` runs once before the first successful start of a write: the file of a node tells the engine there
+// that its output changes. A failure in `before` is not cached so a retry can succeed.
 [<Sealed>]
-type Blob internal (store: IStore, key: string, before: unit -> Task) =
+type Blob internal (store: IStore, key: string, defaultToken: CancellationToken, before: CancellationToken -> Task) =
     let mutable content: Hash option = None
-    let first = lazy (before ())
+    let gate = new SemaphoreSlim(1, 1)
+    let mutable started = false
 
-    new(store: IStore, key: string) = Blob(store, key, (fun () -> Task.CompletedTask))
+    let ensureStarted (token: CancellationToken) : Task =
+        if Volatile.Read(&started) then
+            Task.CompletedTask
+        else
+            task {
+                do! gate.WaitAsync token
+
+                try
+                    if not started then
+                        do! before token
+                        Volatile.Write(&started, true)
+                finally
+                    gate.Release() |> ignore
+            }
+
+    new(store: IStore, key: string) = Blob(store, key, CancellationToken.None, fun _ -> Task.CompletedTask)
 
     member _.Store = store
     member _.Key = key
     member _.Uri = store.Uri key
-    member _.Exists() = store.Exists key
-    member _.OpenRead() = store.OpenRead key
+    member _.Exists(?token: CancellationToken) = store.Exists(key, defaultArg token defaultToken)
+    member _.OpenRead(?token: CancellationToken) = store.OpenRead(key, defaultArg token defaultToken)
 
     /// The content hash of the file, after `Write` or `WriteFile` of this value wrote it.
     member _.Content = content
 
     /// Writes the file through a stream: see `IStore.Write`.
-    member _.Write(write: Stream -> Task) : Task<unit> =
+    member _.Write(write: Stream -> Task, ?token: CancellationToken) : Task<unit> =
+        let token = defaultArg token defaultToken
+
         task {
-            do! first.Value
-            let! hash = store.Write(key, write)
+            do! ensureStarted token
+            let! hash = store.Write(key, (fun stream _ -> write stream), token)
             content <- Some hash
         }
 
     /// Writes the file with a tool that writes to an address: see `IStore.WriteAt`.
-    member _.WriteFile(write: string -> unit) : Task<unit> =
+    member _.WriteFile(write: string -> unit, ?token: CancellationToken) : Task<unit> =
+        let token = defaultArg token defaultToken
+
         task {
-            do! first.Value
+            do! ensureStarted token
 
             let! hash =
                 store.WriteAt(
                     key,
-                    fun address ->
+                    (fun address _ ->
                         write address
-                        Task.CompletedTask
+                        Task.CompletedTask),
+                    token
                 )
 
             content <- Some hash
@@ -154,47 +178,55 @@ type Blob internal (store: IStore, key: string, before: unit -> Task) =
 /// The store of a folder of this computer.
 [<Sealed>]
 type LocalStore(root: string) =
-    let root = Path.GetFullPath root
+    let root = Path.TrimEndingDirectorySeparator(Path.GetFullPath root)
+    let rootPrefix = if root.EndsWith Path.DirectorySeparatorChar then root else root + string Path.DirectorySeparatorChar
 
     let pathOf (key: string) =
         let path = Path.GetFullPath(Path.Combine(root, key))
 
-        if not (path.StartsWith(root + string Path.DirectorySeparatorChar, StringComparison.Ordinal)) then
+        if not (path.StartsWith(rootPrefix, StringComparison.Ordinal)) then
             invalidArg "key" $"The key '{key}' is not in the folder of the store."
 
         path
 
-    let hashFile (path: string) : Task<Hash> =
+    let hashFile (path: string) (token: CancellationToken) : Task<Hash> =
         task {
             use stream = File.OpenRead path
-            let! bytes = SHA256.HashDataAsync(stream).AsTask()
+            let! bytes = SHA256.HashDataAsync(stream, token).AsTask()
             return Hash(Convert.ToHexStringLower bytes)
         }
 
     // A new file gets a temporary name in the folder of its final name, and then the final name. On one file
     // system, the change of a name is one step: a reader gets the old file or the complete new file.
-    // The result of `write` is the result of the commit, for example the content hash of the temporary file.
-    let commit (key: string) (write: string -> Task<'R>) : Task<'R> =
+    let commit (key: string) (token: CancellationToken) (write: string -> Task<'R>) : Task<'R> =
         task {
+            token.ThrowIfCancellationRequested()
             let path = pathOf key
             let folder = Path.GetDirectoryName path
             Directory.CreateDirectory folder |> ignore
             // The temporary name keeps the extension: some tools select the format of a file from it.
             let temporary = Path.Combine(folder, $".tmp-{Guid.NewGuid():N}-{Path.GetFileName path}")
+            let mutable committed = false
 
             try
                 let! result = write temporary
+                token.ThrowIfCancellationRequested()
                 File.Move(temporary, path, true)
+                committed <- true
                 return result
             finally
-                File.Delete temporary
+                if not committed then
+                    try
+                        File.Delete temporary
+                    with _ ->
+                        ()
         }
 
-    let writeStream (temporary: string) (write: Stream -> Task) : Task<Hash option> =
+    let writeStream (temporary: string) (token: CancellationToken) (write: Stream -> CancellationToken -> Task) : Task<Hash option> =
         task {
             use file = File.Create temporary
             use hashing = new HashingStream(file)
-            do! write hashing
+            do! write hashing token
             return hashing.Finish()
         }
 
@@ -202,37 +234,60 @@ type LocalStore(root: string) =
 
     interface IStore with
         member _.Uri key = pathOf key
-        member _.Exists key = Task.FromResult(File.Exists(pathOf key))
-        member _.OpenRead key = Task.FromResult(File.OpenRead(pathOf key) :> Stream)
 
-        member _.Write(key, write) =
-            commit key (fun temporary ->
+        member _.Exists(key, token) =
+            token.ThrowIfCancellationRequested()
+            Task.FromResult(File.Exists(pathOf key))
+
+        member _.TryOpenRead(key, token) =
+            token.ThrowIfCancellationRequested()
+
+            try
+                Task.FromResult(Some(File.OpenRead(pathOf key) :> Stream))
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> Task.FromResult None
+
+        member _.OpenRead(key, token) =
+            token.ThrowIfCancellationRequested()
+            Task.FromResult(File.OpenRead(pathOf key) :> Stream)
+
+        member _.Write(key, write, token) =
+            commit key token (fun temporary ->
                 task {
-                    // One pass for a writer that only appends. If not, the hash is from the complete file.
-                    match! writeStream temporary write with
+                    match! writeStream temporary token write with
                     | Some hash -> return hash
-                    | None -> return! hashFile temporary
+                    | None -> return! hashFile temporary token
                 })
 
-        // The tool wrote the file, thus the store reads it one time for the hash.
-        member _.WriteAt(key, write) =
-            commit key (fun temporary ->
+        member _.WriteAt(key, write, token) =
+            commit key token (fun temporary ->
                 task {
-                    do! write temporary
-                    return! hashFile temporary
+                    do! write temporary token
+                    return! hashFile temporary token
                 })
 
-        // The file goes to the temporary name first. In one file system, that move is a change of the name and
-        // no byte is written. From a different file system, the system copies the file: the temporary name then
-        // keeps a part of a file away from the final name.
-        member _.Import(key, file, take) =
-            commit key (fun temporary ->
-                Task.Run<unit>(fun () ->
+        member _.Import(key, file, take, token) =
+            commit key token (fun temporary ->
+                task {
                     if take then
                         File.Move(file, temporary)
                     else
-                        File.Copy(file, temporary)))
+                        use src = File.OpenRead file
+                        use dst = File.Create temporary
+                        do! src.CopyToAsync(dst, token)
+                })
             :> Task
+
+        member _.Delete(key, token) =
+            token.ThrowIfCancellationRequested()
+
+            try
+                File.Delete(pathOf key)
+            with :? DirectoryNotFoundException ->
+                ()
+
+            Task.CompletedTask
 
 /// One read of the code of a node: what it read, and the content hash that it got.
 type Read =
@@ -267,15 +322,7 @@ type Stamp =
 // The first two lines are the stamp of version 0.1.0: that version made no trace.
 module Stamp =
     let private keyOf (key: string) = key + ".stamp"
-
     let private isHash (text: string) = text.Length = 64
-
-    let private writeText (store: IStore) (key: string) (text: string) : Task<unit> =
-        task {
-            let bytes = Encoding.UTF8.GetBytes text
-            let! _ = store.Write(keyOf key, (fun stream -> stream.WriteAsync(bytes, 0, bytes.Length)))
-            return ()
-        }
 
     /// The text of a stamp.
     let format (stamp: Stamp) : string =
@@ -309,52 +356,54 @@ module Stamp =
                       Content = Hash lines[1] }
 
     /// The stamp of the file of `key`, or nothing when the file or a complete stamp is missing.
-    let read (store: IStore) (key: string) : Task<Stamp option> =
+    let read (store: IStore) (key: string) (token: CancellationToken) : Task<Stamp option> =
         task {
-            let! hasFile = store.Exists key
-            let! hasStamp = store.Exists(keyOf key)
+            match! store.TryOpenRead(keyOf key, token) with
+            | None -> return None
+            | Some stream ->
+                use stream = stream
+                let! hasFile = store.Exists(key, token)
 
-            if not (hasFile && hasStamp) then
-                return None
-            else
-                use! stream = store.OpenRead(keyOf key)
-                use reader = new StreamReader(stream)
-                let! text = reader.ReadToEndAsync()
-                return parse text
+                if not hasFile then
+                    return None
+                else
+                    use reader = new StreamReader(stream)
+                    let! text = reader.ReadToEndAsync token
+                    return parse text
         }
 
-    let write (store: IStore) (key: string) (stamp: Stamp) : Task<unit> = writeText store key (format stamp)
-
-    /// Makes the stamp of `key` not valid. Do this before the file changes: if the change stops before its end,
-    /// the old stamp must not say that the new file is current.
-    let clear (store: IStore) (key: string) : Task<unit> =
+    let write (store: IStore) (key: string) (stamp: Stamp) (token: CancellationToken) : Task<unit> =
         task {
-            let! hasStamp = store.Exists(keyOf key)
-
-            if hasStamp then
-                do! writeText store key "building"
+            let bytes = Encoding.UTF8.GetBytes(format stamp)
+            let! _ = store.Write(keyOf key, (fun stream ct -> stream.WriteAsync(bytes, 0, bytes.Length, ct)), token)
+            return ()
         }
 
-    /// Keeps the file of `key` and its stamp under `previous`, when the file has a complete stamp: the version
-    /// before the next write. A store has no function that changes a name, thus this is a copy.
-    let keep (store: IStore) (key: string) (previous: string) : Task<unit> =
+    /// Removes the stamp of `key` before the file changes: if the change stops before its end, the old stamp
+    /// cannot say that the new file is current.
+    let clear (store: IStore) (key: string) (token: CancellationToken) : Task<unit> =
+        task { do! store.Delete(keyOf key, token) }
+
+    /// Keeps the file of `key` and its stamp under `previous`, when the file has a complete stamp.
+    let keep (store: IStore) (key: string) (previous: string) (token: CancellationToken) : Task<unit> =
         task {
-            match! read store key with
+            match! read store key token with
             | None -> ()
             | Some stamp ->
-                do! clear store previous
+                do! clear store previous token
 
                 let! _ =
                     store.Write(
                         previous,
-                        fun target ->
+                        (fun target ct ->
                             task {
-                                use! source = store.OpenRead key
-                                do! source.CopyToAsync target
-                            }
+                                use! source = store.OpenRead(key, ct)
+                                do! source.CopyToAsync(target, ct)
+                            }),
+                        token
                     )
 
-                do! write store previous stamp
+                do! write store previous stamp token
         }
 
 /// Plug point: how a value of type 'T becomes the content of a file.

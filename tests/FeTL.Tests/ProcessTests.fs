@@ -6,7 +6,6 @@ open System.Diagnostics
 open System.IO
 open System.Threading
 open Microsoft.VisualStudio.TestTools.UnitTesting
-open Fli
 open FeTL
 open FeTL.Tests.Support
 open FeTL.Tests.FileSetTests
@@ -24,8 +23,7 @@ let private alive (text: string) : int list =
         | _ -> None)
     |> List.ofArray
 
-/// Waits until the number of the processes with the text is `count`, for a maximum of 60 seconds. With a pool of
-/// one thread, a node starts some seconds after the run: see `pause`.
+/// Waits until the number of the processes with the text is `count`, for a maximum of 60 seconds.
 let private waitFor (text: string) (count: int) : int =
     let watch = Stopwatch.StartNew()
 
@@ -37,11 +35,7 @@ let private waitFor (text: string) (count: int) : int =
 /// A time for `sleep` that no other process has: it identifies the processes of one test.
 let private uniqueSeconds () = $"30.{Random.Shared.Next(100000, 999999)}"
 
-let private bash (script: string) =
-    cli {
-        Exec "bash"
-        Arguments [ "-c"; script ]
-    }
+let private bash (script: string) = Proc.Spec("bash", arguments = [ "-c"; script ])
 
 let private run (code: Etl<'T>) : 'T = wait (Engine().Run(Etl.calc "process" () code))
 
@@ -71,7 +65,7 @@ type ProcessTests() =
 
     [<TestMethod>]
     member _.AProgramThatDoesNotExistIsAFailureOfTheNode() =
-        let missing = Etl.calc "missing" () (etl { return! Proc.Run(cli { Exec "fetl-no-such-program" }) })
+        let missing = Etl.calc "missing" () (etl { return! Proc.Run("fetl-no-such-program") })
         let failure = failureOf (fun () -> Engine().Run missing)
         Assert.AreEqual("missing", (failure :?> NodeFailedException).Node.Name)
 
@@ -106,19 +100,22 @@ type ProcessTests() =
         Assert.AreEqual(0, waitFor seconds 0)
 
     [<TestMethod>]
-    member _.CancelAfterStopsTheProcessAfterItsTime() =
+    member _.APreCancelledTokenDoesNotStartTheProcess() =
+        let marker = Path.Combine(tempFolder (), "started.txt")
+        use source = new CancellationTokenSource()
+        source.Cancel()
+        let node = Etl.calc "never" () (etl { return! Proc.Run(bash $"echo ran > '{marker}'") })
+        let failure = failureOf (fun () -> Engine(cancellationToken = source.Token).Run node)
+        Assert.IsInstanceOfType<OperationCanceledException> failure |> ignore
+        Assert.IsFalse(File.Exists marker)
+
+    [<TestMethod>]
+    member _.TimeoutStopsTheProcessAfterItsTime() =
         let seconds = uniqueSeconds ()
 
         let slow =
             Etl.calc "slow" () (etl {
-                return!
-                    Proc.Run(
-                        cli {
-                            Exec "bash"
-                            Arguments [ "-c"; $"sleep {seconds}; echo not here" ]
-                            CancelAfter 300
-                        }
-                    )
+                return! Proc.Run("bash", arguments = [ "-c"; $"sleep {seconds}; echo not here" ], timeout = TimeSpan.FromMilliseconds 300.0)
             })
 
         let watch = Stopwatch.StartNew()
@@ -129,25 +126,23 @@ type ProcessTests() =
         Assert.AreEqual(0, waitFor seconds 0)
 
     [<TestMethod>]
-    member _.TheDescriptionGivesTheFolderTheEnvironmentAndTheInput() =
+    member _.TheSpecGivesTheFolderTheEnvironmentAndTheInput() =
         let bench = Bench()
         let folder = tempFolder ()
 
         let described =
             Etl.calc "described" () (etl {
                 let! scratch = Etl.scratch
-                // With no folder in the description, the process runs in the scratch folder of the node.
+                // With no folder in the spec, the process runs in the scratch folder of the node.
                 let! inScratch = Proc.Run(bash "pwd")
 
                 let! explicit =
                     Proc.Run(
-                        cli {
-                            Exec "bash"
-                            Arguments [ "-c"; "pwd; echo $FETL_TEST_NAME; cat" ]
-                            WorkingDirectory folder
-                            EnvironmentVariables [ ("FETL_TEST_NAME", "a value") ]
-                            Input "from the input"
-                        }
+                        "bash",
+                        arguments = [ "-c"; "pwd; echo $FETL_TEST_NAME; cat" ],
+                        workingDirectory = folder,
+                        environment = [ ("FETL_TEST_NAME", "a value") ],
+                        input = "from the input"
                     )
 
                 return scratch, inScratch.Text, explicit.Text
@@ -159,29 +154,11 @@ type ProcessTests() =
 
     [<TestMethod>]
     member _.ACommandOfAShellKeepsItsQuotationMarks() =
-        let result =
-            run (
-                Proc.Run(
-                    cli {
-                        Shell BASH
-                        Command "echo \"a  b\" 'c  d' | tr a-z A-Z"
-                    }
-                )
-            )
-
+        let result = run (Proc.Shell("echo \"a  b\" 'c  d' | tr a-z A-Z", shell = Bash))
         Assert.AreEqual("A  B C  D", result.Text)
 
-        // Arguments as one text, as the author wrote them.
-        let text =
-            run (
-                Proc.Run(
-                    cli {
-                        Exec "bash"
-                        Arguments "-c \"echo from a text\""
-                    }
-                )
-            )
-
+        // Raw argument text passed verbatim.
+        let text = run (Proc.Run("bash", argumentText = "-c \"echo from a text\""))
         Assert.AreEqual("from a text", text.Text)
 
     [<TestMethod>]
@@ -190,24 +167,6 @@ type ProcessTests() =
         let result = run (Proc.Run(bash "echo one; echo two >&2; echo three", onLine = lines.Enqueue))
         CollectionAssert.AreEquivalent([| "one"; "two"; "three" |], lines.ToArray())
         Assert.AreEqual("one\nthree", result.Text)
-
-    [<TestMethod>]
-    member _.ADescriptionThatFeTLDoesNotApplyIsAnError() =
-        let withOutput =
-            Etl.calc "with-output" () (etl {
-                return!
-                    Proc.Run(
-                        cli {
-                            Exec "bash"
-                            Arguments [ "-c"; "echo a" ]
-                            Output "a-file.txt"
-                        }
-                    )
-            })
-
-        let failure = failureOf (fun () -> Engine().Run withOutput)
-        Assert.IsInstanceOfType<ArgumentException> failure.InnerException |> ignore
-        StringAssert.Contains(failure.Message, "'Output'")
 
     [<TestMethod>]
     member _.TheVersionOfAToolIsASource() =
@@ -272,3 +231,20 @@ type ProcessTests() =
         File.WriteAllText(Path.Combine(remote, "b.txt"), "b12")
         Assert.AreEqual(5L, wait (bench.Engine().Run total))
         Assert.AreEqual((3, 2), (counter["mirror"], counter["total"]))
+
+    [<TestMethod>]
+    member _.PreCancelledTokenDoesNotStartProcess() =
+        let folder = tempFolder ()
+        let marker = Path.Combine(folder, "started.txt")
+        use cts = new CancellationTokenSource()
+
+        let node =
+            Etl.calc "pre-cancelled" () (etl {
+                // Cancel inside the node right before launching the process so Launch.run receives a cancelled token.
+                cts.Cancel()
+                return! Proc.Run("bash", arguments = [ "-c"; $"echo ran > '{marker}'" ], workingDirectory = folder)
+            })
+
+        let failure = failureOf (fun () -> Engine(cancellationToken = cts.Token).Run node)
+        Assert.IsInstanceOfType<OperationCanceledException> failure |> ignore
+        Assert.IsFalse(File.Exists marker, "Process should not have started for an already-cancelled token.")

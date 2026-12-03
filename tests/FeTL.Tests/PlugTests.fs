@@ -3,40 +3,66 @@ module FeTL.Tests.PlugTests
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Threading
 open System.Threading.Tasks
 open Microsoft.VisualStudio.TestTools.UnitTesting
-open EffectfulCode
 open FeTL
 open FeTL.Tests.Support
 
-/// An example of a store that is not a folder: the files are in memory. An S3 store has the same five members.
+/// An example of a store that is not a folder: the files are in memory.
 type MemoryStore() =
     let files = ConcurrentDictionary<string, byte[]>()
     member _.Keys = files.Keys |> Seq.sort |> List.ofSeq
 
     interface IStore with
         member _.Uri key = $"memory://{key}"
-        member _.Exists key = Task.FromResult(files.ContainsKey key)
-        member _.OpenRead key = Task.FromResult(new MemoryStream(files[key]) :> Stream)
+        member _.Exists(key, _) = Task.FromResult(files.ContainsKey key)
 
-        member _.Write(key, write) =
+        member _.TryOpenRead(key, _) =
+            match files.TryGetValue key with
+            | true, data -> Task.FromResult(Some(new MemoryStream(data) :> Stream))
+            | false, _ -> Task.FromResult None
+
+        member _.OpenRead(key, _) = Task.FromResult(new MemoryStream(files[key]) :> Stream)
+
+        member _.Write(key, write, token) =
             task {
                 use memory = new MemoryStream()
-                do! write memory
+                do! write memory token
                 let bytes = memory.ToArray()
                 files[key] <- bytes
                 return Hash.ofBytes bytes
             }
 
-        member _.WriteAt(_, _) = raise (NotSupportedException "This store has no address that a tool can write to.")
+        member _.WriteAt(_, _, _) = raise (NotSupportedException "This store has no address that a tool can write to.")
 
         // As an upload: the store reads the file, and the file stays.
-        member _.Import(key, file, _) =
+        member _.Import(key, file, _, _) =
             files[key] <- File.ReadAllBytes file
             Task.CompletedTask
 
+        member _.Delete(key, _) =
+            files.TryRemove key |> ignore
+            Task.CompletedTask
+
 /// An example of an effect of a plug-in: a question to a service that the engine has.
-type Lookup = Lookup of key: string
+type Lookup =
+    | Lookup of key: string
+    interface IEffect<int>
+
+/// An interface-typed effect implemented by concrete request types.
+type IComputeEffect =
+    inherit IEffect<int>
+    abstract Value: int
+
+type DoubleValue =
+    { Input: int }
+    interface IComputeEffect with
+        member x.Value = x.Input * 2
+
+type ReadCounter =
+    | ReadCounter of name: string
+    interface IEffect<int>
 
 let lookup (key: string) : Etl<int> = Etl.perform (Lookup key)
 
@@ -115,6 +141,47 @@ type PlugTests() =
         let engine = Engine()
         engine.Handle(fun (Lookup key) -> task { return key.Length })
         Assert.AreEqual(5, wait (engine.Run lengths))
+
+    [<TestMethod>]
+    member _.AnInterfaceTypedHandlerMatchesConcreteEffects() =
+        let doubled = Etl.calc "doubled" () (etl { return! Etl.perform { Input = 21 } })
+        let engine = Engine()
+        engine.Handle<IComputeEffect, int>(fun eff -> Task.FromResult eff.Value)
+        Assert.AreEqual(42, wait (engine.Run doubled))
+
+    [<TestMethod>]
+    member _.RepeatedHandleReadWithChangingAnswerIsNotDropped() =
+        let store = LocalStore(tempFolder ())
+        let counter = Counter()
+        let secondValue = ref 2
+
+        let pair =
+            Etl.node "pair" () (Sink.file store json) (etl {
+                let! a = Etl.perform (ReadCounter "seq")
+                let! b = Etl.perform (ReadCounter "seq")
+                counter.Ran "pair"
+                return a + b
+            })
+
+        let run () =
+            let calls = ref 0
+            let engine = Engine()
+
+            engine.HandleRead(fun (ReadCounter _) ->
+                let n = Interlocked.Increment calls
+                Task.FromResult(if n = 1 then 1 else secondValue.Value))
+
+            let value = wait (engine.Run pair)
+            value, (engine.Steps |> List.find (fun s -> s.Node.Name = "pair")).Action
+
+        Assert.AreEqual((3, Build), run ())
+        Assert.AreEqual((3, Reuse), run ())
+        Assert.AreEqual(1, counter["pair"])
+
+        // Only the second read of the same effect changed -> must rebuild!
+        secondValue.Value <- 10
+        Assert.AreEqual((11, Build), run ())
+        Assert.AreEqual(2, counter["pair"])
 
     [<TestMethod>]
     member _.AnEffectWithNoHandlerIsAFailureAtItsPlace() =
